@@ -66,6 +66,14 @@ class Model(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("no best.txt in out/unsloth--Some-Model-GGUF--Q8_0 yet", p.stdout)
 
+    def test_out_prints_the_models_directory(self):
+        """what a job pushes to another host to resume a model's run there."""
+        p = cli("out", "unsloth/Some-Model-GGUF:Q8_0")
+        self.assertEqual((p.returncode, p.stdout), (0, "out/unsloth--Some-Model-GGUF--Q8_0\n"), p.stderr)
+        out = tmpdir(self.addCleanup) / "run"
+        p = cli("out", MOE, "--out", out, "--name", "other")
+        self.assertEqual((p.returncode, p.stdout), (0, f"{out}\n"), p.stderr)
+
     def test_the_model_flags_still_work(self):
         out = tmpdir(self.addCleanup) / "run"
         p = cli("status", "-m", MOE, "--out", out)

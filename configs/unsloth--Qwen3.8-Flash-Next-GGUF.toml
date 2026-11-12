@@ -4,5 +4,22 @@ repo = "unsloth/Qwen3.8-Flash-Next-GGUF"
 license = "qwen-community-1.0" # restricted in aimbot's registry: read its terms before publishing
 
 [quant.UD-IQ4_XS]
-file = "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf"
-sha256 = "5ce89370720f8bf90890f439361282104c1aa1482d4013bb9a50923e758e71a4"
+file = "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
+sha256 = "93ff23a08e5cd7501f24fa16f5b415d5807d0175e04edd3ed6a7a41b601a4eef"
+recipe = { index = 33, pcs = 8, residual = false }
+weight = 1.754
+scale = 0.94
+
+[quant.UD-IQ4_XS.eval]
+refusals = 0.08
+base = 0.99
+n = 300
+kl_first_token = 0.09
+kl_text = 0.0947
+think = 0.0938
+think_base = 0.9766
+think_n = 128
+loops = 0.14
+full_refusals = 0.18
+full_n = 50
+llama_cpp = "f7b886fe6fe5d4cdafaac0d60d7cfa84ae43961d"

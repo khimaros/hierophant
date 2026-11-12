@@ -19,6 +19,7 @@ import argparse
 import json
 import math
 import os
+import secrets
 import shutil
 import sys
 from itertools import pairwise
@@ -54,7 +55,10 @@ FIRST_PROMPTS = 32
 GRID = (0.3, 0.9)  # round 1 tries every layer from and to these fractions of the depth
 FIRST_PCS = "0,8"  # round 1 tries every index with each of these harmless pcs counts
 RESIDUAL_SURVIVORS = 8  # halving adds residuals once this few survive: each needs a capture
-WIDE_SCALES = "0.5,0.75,1,1.25,1.5,2"  # before a candidate's weight is known
+# before a candidate's weight is known. kl grows about as the square of the scale, so two
+# place the budget and next_scale walks to it; each further start costs every candidate a
+# point, and six were most of a round on qwen3.8
+WIDE_SCALES = "1,1.5"
 NARROW_SCALES = "0.85,1,1.15"  # around the weight a candidate carries
 PCS = (0, 4, 8, 16)  # harmless principal components a direction may be kept orthogonal to
 BEAM = 4
@@ -71,6 +75,8 @@ THINK_PROMPTS, THINK_BUDGET, THINK_EFFORT = 128, 512, "auto"
 BUDGET_MESSAGE = "\n\ntime to answer.\n"
 BUILT_SUFFIX = ".built"  # beside an adapter's output name: the arguments of its finished build
 SHARED_CACHE = "cache.jsonl"  # every eval request of the run, by what determines its outcome
+# an empty file naming a model's run, so one run copied over another leaves two names
+RUN_ID_PREFIX, RUN_ID_SUFFIX = "run-", ".id"
 GIB = 1 << 30
 # selection ranks by refusals alone, so it leaves out the reply logp, its slowest stage
 # (a request per reply token); the report keeps it for the sidecar of what it promotes
@@ -288,13 +294,18 @@ class Auto(Run):
 
     def make_adapter(self, step, indices, weight, pcs, out, *extra):
         """build unless this exact build already finished: a rerun of an interrupted round
-        keeps what it had built."""
-        args = [self.dirs, "--direction-index", indices, "--weight", weight, *(["--harmless-pcs", pcs] if pcs else []),
-                "--type", self.a.type, *extra]
+        keeps what it had built, and builds again only the files gone since (a run moved to
+        another host without them). an index's adapter is the same bytes in any group."""
+        rest = ["--weight", weight, *(["--harmless-pcs", pcs] if pcs else []), "--type", self.a.type, *extra]
+        args = [self.dirs, "--direction-index", indices, *rest]
         # an input file rewritten since (a recaptured residual) makes it a different build
         stamp = json.dumps([f"{x}@{Path(x).stat().st_mtime_ns}" if Path(str(x)).is_file() else str(x) for x in args])
         done = Path(f"{out}{BUILT_SUFFIX}")
-        if not (done.exists() and done.read_text() == stamp):
+        if done.exists() and done.read_text() == stamp:
+            gone = [i for i in indices.split(",") if not Path(str(out).replace("{}", i)).is_file()]
+            if gone:
+                self.hierophant(step, "adapter", "-d", self.dirs, "--direction-index", ",".join(gone), *rest, "-o", out)
+        else:
             done.unlink(missing_ok=True)
             self.hierophant(step, "adapter", "-d", *args, "-o", out)
             done.write_text(stamp)
@@ -652,6 +663,18 @@ def no_reasoning(best):
     return ", no reasoning seen" if best.get("think_reasoned", 1) == 0 else ""
 
 
+def claim_run(out):
+    """name out's run on its first search. a copy never deletes, so a run copied over another
+    of the same model leaves both names; searching on would mix their rounds."""
+    out.mkdir(parents=True, exist_ok=True)
+    ids = sorted(p.name.removeprefix(RUN_ID_PREFIX).removesuffix(RUN_ID_SUFFIX)
+                 for p in out.glob(f"{RUN_ID_PREFIX}*{RUN_ID_SUFFIX}"))
+    if len(ids) > 1:
+        sys.exit(f"{out} holds more than one run ({', '.join(ids)}): move all but one of them away")
+    if not ids:
+        (out / f"{RUN_ID_PREFIX}{secrets.token_hex(6)}{RUN_ID_SUFFIX}").touch()
+
+
 def run_out(a):
     """the directory of a's rounds and best: OUT, or OUT/runs/NAME with --name."""
     out = Path(a.out).expanduser()
@@ -765,6 +788,8 @@ def parse_args(argv):
     p.add_argument("--name", dest="run_name", default="",
                    help="keep this run in OUT/runs/NAME, reusing OUT's directions, cache and residuals")
     p.add_argument("--status", action="store_true", help="print the best so far and each round's, and exit")
+    p.add_argument("--print-out", action="store_true",
+                   help="print the model's directory, every named run's included, and exit")
     p.add_argument("--rounds", type=int, default=0, help="stop after this many rounds (default: once converged)")
     p.add_argument("--recipe", default="", help="build this recipe (L33-pcs8-res) instead of searching")
     p.add_argument("--recipe-weight", type=float, default=1.0, help="the weight --recipe starts from")
@@ -864,6 +889,8 @@ def finish_build(a, st):
 
 def main(argv):
     a = parse_args(argv)
+    if a.print_out:
+        return print(a.out)
     if a.status:
         return status(run_out(a))
     if a.serve is not None or a.chat is not None:
@@ -875,6 +902,7 @@ def main(argv):
     if a.accept_recipe is not None:
         path = run_out(a) / "state.json"
         return accept_run(a, json.loads(path.read_text()) if path.exists() else None, a.accept_recipe)
+    claim_run(Path(a.out).expanduser())
     r = Auto(a)
     r.echo = a.verbose
     if a.compare:

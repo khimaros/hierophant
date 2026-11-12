@@ -8,3 +8,4 @@
 !/data/manifest.json
 __pycache__/
 *.part
+nanostack.toml

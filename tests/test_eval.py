@@ -280,6 +280,20 @@ class Resume(unittest.TestCase):
     def cache(self):
         return self.dir / "results.json.cache.jsonl"
 
+    def test_the_server_keeps_no_prompt_cache_or_checkpoints(self):
+        """the eval never repeats a prompt, and on a hybrid model every saved slot state
+        copies its whole recurrent state: on qwen3.8, 32 first tokens fell from 5.4 s to
+        1.1 s without either."""
+        argv = self.dir / "server-argv.txt"
+        wrapper = self.dir / "server.sh"
+        wrapper.write_text(f'#!/bin/sh\necho "$@" > {argv}\nexec {LLAMA_SERVER} "$@"\n')
+        wrapper.chmod(0o755)
+        p = self.eval("--results", self.dir / "fresh.json", server=wrapper)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = argv.read_text().split()
+        self.assertEqual(got[got.index("--cache-ram") + 1], "0")
+        self.assertEqual(got[got.index("--ctx-checkpoints") + 1], "0")
+
     def test_a_finished_eval_reruns_without_a_server(self):
         self.assertEqual(self.first.returncode, 0, self.first.stdout + self.first.stderr)
         p = self.eval(server="/nonexistent/llama-server")
@@ -309,12 +323,47 @@ class Resume(unittest.TestCase):
         self.assertRegex(p.stdout, r"cache: \d+ reused, 0 new")
         self.assertEqual(json.loads(other.read_text()), json.loads((self.dir / "results.json").read_text()))
 
+    def test_the_same_model_in_another_users_hugging_face_cache_reuses_the_cache(self):
+        """a run moved to another host or user finds the model under another home."""
+        def hub(user):
+            snap = self.dir / user / ".cache" / "huggingface" / "hub" / "models--org--moe" / "snapshots" / "rev"
+            snap.mkdir(parents=True, exist_ok=True)
+            (snap / MOE.name).unlink(missing_ok=True)
+            (snap / MOE.name).symlink_to(MOE)
+            return snap / MOE.name
+        moved = self.dir / "moved.json"
+        p = self.eval("-m", hub("root"), "--results", moved)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        again = self.dir / "moved-again.json"
+        # only the model's sha256 is new: it is kept by path, so a file is not hashed twice
+        p = self.eval("-m", hub("someone"), "--results", again, "--cache", f"{moved}.cache.jsonl",
+                      server="/nonexistent/llama-server")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(json.loads(again.read_text()), json.loads(moved.read_text()))
+
     def test_a_changed_judge_rejudges_the_same_replies(self):
         n = len(self.cache().read_text().splitlines())
         p = self.eval("--judge", "self")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         # one new verdict per prompt at the base and each scale, and nothing else
         self.assertEqual(len(self.cache().read_text().splitlines()), n + 3 * 3)
+
+
+class LegacyCache(unittest.TestCase):
+    """a cache from before models were keyed by their place in the hugging face cache named
+    them by absolute path; a rental's was root's."""
+
+    def test_a_cache_keyed_by_roots_path_is_still_read(self):
+        from hierophant_eval import Cache
+
+        path = tmpdir(self.addCleanup) / "c.jsonl"
+        model = "models--org--moe/snapshots/rev/m.gguf"
+        old = Cache(path)
+        old.memo(["replies", {"model": f"/root/.cache/huggingface/hub/{model}"}, "base", "hi"], lambda: "old")
+        old.file.close()
+        new = Cache(path)
+        self.addCleanup(new.file.close)
+        self.assertEqual(new.memo(["replies", {"model": model}, "base", "hi"], lambda: "new"), "old")
 
 
 class MissingLogprobs(unittest.TestCase):

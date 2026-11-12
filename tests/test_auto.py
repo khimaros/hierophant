@@ -19,6 +19,7 @@ from common import CLI, LLAMA_SERVER, ROOT, TIED, Reader, raw, tmpdir
 sys.path.insert(0, str(ROOT / "scripts"))
 import hierophant_auto as auto
 import hierophant_config
+import hierophant_eval
 from hierophant_config import ConfigError
 
 LOOSE_KLD = 100  # the tiny model's kl is far above any real budget
@@ -441,6 +442,13 @@ class Auto(unittest.TestCase):
             self.assertEqual(len([p for p in points if "refusals" in p and p["scale"]]), 1, points)
             self.assertFalse(any("reply_logp" in p for p in points))
 
+    def test_a_wide_sweep_starts_from_two_scales(self):
+        """kl grows about as the square of the scale, so two scales place the budget and
+        next_scale walks to it: each start beyond those cost every candidate a point."""
+        tries = hierophant_eval.BUDGET_TRIES
+        for points in json.loads((self.out / "round-1" / "select-wide.json").read_text()).values():
+            self.assertLessEqual(len([p for p in points if p["scale"]]), 2 + tries, points)
+
     def test_the_report_keeps_the_reply_logp_of_the_adapter_it_promotes(self):
         cmds = (self.out / "logs" / "round-1-report.log").read_text()
         self.assertIn("--at-budget", cmds)
@@ -493,6 +501,38 @@ class Resume(unittest.TestCase):
         for log in evals:
             self.assertRegex(log.read_text().rsplit("cache: ", 1)[-1], r"^\d+ reused, 0 new", log.name)
         self.assertEqual((out / "history.txt").read_text(), first_history(first))
+        # one run, named once, however often it is resumed
+        self.assertEqual(len(list(out.glob(f"*{auto.RUN_ID_SUFFIX}"))), 1)
+
+    def test_two_runs_copied_into_one_directory_are_refused(self):
+        """a copy never deletes, so a run copied over another of the same model leaves both
+        names; searching on would mix their rounds."""
+        out = tmpdir(self.addCleanup) / "run"
+        out.mkdir()
+        for run_id in ("aaaa", "bbbb"):
+            (out / f"run-{run_id}{auto.RUN_ID_SUFFIX}").touch()
+        p = run_auto(out, "--rounds", "1", "--server", "/nonexistent/llama-server")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn(f"{out} holds more than one run (aaaa, bbbb)", p.stderr)
+        self.assertFalse((out / "logs").exists())
+
+    def test_an_adapter_gone_since_its_build_is_built_again_alone(self):
+        """a run moved to another host without some of its adapters rebuilds just those, the
+        same bytes as before, so their scores still need no server."""
+        out = tmpdir(self.addCleanup) / "run"
+        first = run_auto(out, "--rounds", "1", "--keep-rounds")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        gone = min((out / "round-1").glob("L*.gguf"))
+        gone.unlink()
+        for name in ("state.json", "history.txt"):
+            (out / name).unlink()
+        again = run_auto(out, "--rounds", "1", "--verbose", "--keep-rounds", "--server", "/nonexistent/llama-server")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertTrue(gone.is_file())
+        builds = [line for line in again.stdout.splitlines() if line.startswith("$ ") and " adapter " in line]
+        index = re.match(r"L(\d+)", gone.name)[1]
+        self.assertEqual(len(builds), 1, builds)
+        self.assertIn(f"--direction-index {index} ", builds[0])
 
 
 class ScreenLayers(unittest.TestCase):

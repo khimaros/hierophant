@@ -25,11 +25,14 @@ commands:
            [--weight W] [--curve [NAME=]MAX_W,MAX_POS,MIN_W,MIN_DIST]...
            [--targets K,K] [--type f32|f16] [--no-project-harmless]
            [--harmless-pcs K] [--split [--split-by group|kind]] [-t N]
-  adapter  MODEL --from-adapter ADAPTER -o ADAPTER
+           [--device DEVICE]
+  adapter  MODEL --from-adapter ADAPTER -o ADAPTER [--device DEVICE]
            abliteration lora computed from MODEL's own weights. F+F removes
            both directions (rank 2); NAME is a group (attn, mlp, embd) or a
            tensor kind; --split writes one weight-1 adapter per group (or
-           kind) and layer for the search
+           kind) and layer for the search. the projections run on a GPU when
+           there is one; --device picks one by ggml's name (CPU, CUDA0,
+           Vulkan0, ...)
   kl       MODEL --text FILE --lora ADAPTER --scale S [--lora ADAPTER --scale S]...
            [-c N] [--chunks N] [-ngl N] [-t N]
            llama-perplexity's kl divergence from the base over every position

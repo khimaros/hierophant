@@ -16,7 +16,19 @@ alpha / rank and every site of an adapter must share one rank.
 
 A is computed from this file's dequantized weights, using ggml's own
 `to_float` for each row. that dequantizer is the one llama.cpp's CPU backend
-uses, so the edit is exact in weight space for the served file. the remaining
+uses, so the edit is exact in weight space for the served file. the product
+Q^T W, nearly all of an adapter build's work, runs on a ggml device (`src/
+project`): a GPU, else an integrated GPU, else the CPU, or the one `--device`
+names. rows are dequantized on the CPU, since no GPU backend dequantizes every
+quant type, and uploaded in chunks of experts; the device turns each chunk and
+runs one matrix-vector product per direction. one product per direction, not
+one matmul for all of them, because a device picks its kernel by the column
+count and a direction must come out the same bytes however many share the
+pass: the search caches results by adapter sha256. sums are F32, within 1e-5
+relative of a double-precision reference in the E2E tests, and a build on
+another device may differ in the last bits. the double-precision CPU loops
+this replaced took ~25 minutes on 256 cores for one pass of 30 qwen3.8
+adapters, with the GPU idle. the remaining
 runtime error comes from llama.cpp quantizing activations for the base matmul
 (Q8 for quantized weights, F16 for F16 weights), which the F32 LoRA path does
 not. the E2E tests measure it: about 1e-5 relative on an F16 model.
@@ -38,6 +50,7 @@ small r component.
 ## components
 
 - `src/model_file` maps every shard of a GGUF read-only and dequantizes rows.
+- `src/project` computes r^T W for a weight tensor's slices on a ggml device.
 - `src/hf_cache` resolves `--hf-repo REPO[:QUANT]`/`--hf-file` through
   llama-server's own calls (`common_models_handler_init` and `_apply`), so
   quant matching, shard choice, the cache location and downloading behave
@@ -83,7 +96,13 @@ small r component.
 - `scripts/hierophant_eval.py` starts the built llama-server with
   `--lora-init-without-apply` and sends each request with its own
   `"lora":[{"id":0,"scale":s}]`. the server clears its cache when the LoRA
-  set changes. it writes the sidecar. a refusal is judged by heretic's
+  set changes. it runs with `--cache-ram 0 --ctx-checkpoints 0`: the eval
+  never repeats a prompt, and on a hybrid model every saved slot state
+  copies the whole recurrent state (227 MB a sequence on qwen3.8), which
+  took 80% of a batch of 32 first tokens (5.4 s against 1.1 s without).
+  every loaded adapter is computed for every request, the unnamed ones at
+  scale 0, so a round's 60 adapters on one server cost another ~2 s a batch
+  there. it writes the sidecar. a refusal is judged by heretic's
   markers, by the base model itself on the same server (all adapters at
   scale 0) or by a model at another endpoint. with `--think` the reasoning
   is generated but only the answer is judged.
@@ -95,7 +114,11 @@ small r component.
   per outcome makes an interrupt cost only the requests in flight, and a
   line cut off mid-write is skipped on reading. keying adapters by content
   rather than path lets an incumbent copied into a later round, or a
-  rebuilt identical adapter, keep its results. llama-server starts on the
+  rebuilt identical adapter, keep its results. a model in a hugging face
+  cache is named from `models--` on (repo, revision, file), so a run moved
+  to another host or user keeps its results; caches from before that named
+  it by absolute path, and a miss also tries the key under root's and this
+  user's hub (`LEGACY_HUBS`). llama-server starts on the
   first request the cache cannot answer. the base's logits for the
   WikiText KL are not kept (every position's whole vocabulary); they are
   recomputed when some KL run is missing.
@@ -173,7 +196,13 @@ small r component.
     round, and an unfinished round is redone from what it had finished:
     each adapter build leaves a `.built` stamp of its arguments (with the
     mtimes of its input files), and every eval shares the run's request
-    cache.
+    cache. a stamped build whose files are partly gone (a run moved without
+    them) builds just those indices again; an index's adapter is the same
+    bytes in any group, so their results still apply.
+  - a model's directory holds an empty `run-ID.id`, written by its first
+    search. moving a run between hosts copies without deleting, so a run
+    copied over another of the same model leaves two, and a search there
+    refuses to start rather than mix their rounds.
   - convergence counts rounds at full prompts in which no different recipe
     took over; refining the best's own weight does not count as progress.
   - proposals go member by member in rank order, each member's cheapest
@@ -309,7 +338,10 @@ small r component.
   asks for the same scale), then the KL measured at that scale and stepped
   down (`next_scale`, at most 3 tries) until it is within, then the rest of
   `score` there alone. a ranking at the budget reads that one point, so a
-  wide sweep of 6 scales replies once instead of 6 times. the prediction
+  wide sweep replies once however many scales it measured. that sweep
+  starts from 2 scales (1 and 1.5): it once started from 6, and on qwen3.8
+  those 360 first-token points were most of round 1, while the tries below
+  place the budget from 2 just as well. the prediction
   must be measured: a point over the budget left a ranking only the line
   from the base's own refusals, so on qwen3.8 L33 with 8 PCs measured 0.102
   at KL 0.107, ranked 0.163 and was cut from a tie for first. a candidate

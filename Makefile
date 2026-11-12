@@ -3,9 +3,6 @@ JOBS ?= $(shell nproc)
 # reuse a local llama.cpp checkout instead of fetching the pinned commit
 LLAMA_CPP_DIR ?=
 CMAKE_ARGS ?=
-# where make sync sends this checkout
-HOST ?=
-REMOTE ?= src/hierophant
 
 CMAKE_FLAGS := -G Ninja -DCMAKE_BUILD_TYPE=Release $(CMAKE_ARGS)
 ifneq ($(LLAMA_CPP_DIR),)
@@ -16,7 +13,7 @@ PYTHON := python3 -I
 # the last set fetch_datasets.py writes; present means all of them are
 DATASETS := data/harmful-lat.txt
 
-.PHONY: build configure test test-e2e precommit format datasets models clean sync
+.PHONY: build configure test test-e2e precommit format datasets models clean
 
 build: configure
 	cmake --build $(BUILD_DIR) -j $(JOBS) --target hierophant-core llama-server llama-cli llama-perplexity
@@ -49,11 +46,3 @@ format:
 
 clean:
 	rm -rf $(BUILD_DIR)
-
-# configs travel both ways, the newer file winning; everything else is pushed.
-# pull first: the checkout there is overwritten, and a build there writes its config
-sync:
-	@test -n "$(HOST)" || { echo "usage: make sync HOST=kairos [REMOTE=src/hierophant]"; exit 1; }
-	rsync -rtuv $(HOST):$(REMOTE)/configs/ configs/
-	rsync -rlptDv --exclude-from=.gitignore --exclude=.git/ --exclude=configs/ --delete ./ $(HOST):$(REMOTE)/
-	rsync -rtuv configs/ $(HOST):$(REMOTE)/configs/

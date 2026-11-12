@@ -6,6 +6,7 @@
 #include "directions.h"
 #include "hf_cache.h"
 #include "model_file.h"
+#include "project.h"
 #include "sites.h"
 #include "util.h"
 
@@ -157,42 +158,6 @@ struct curves {
     }
 };
 
-using vecs = std::vector<std::vector<float>>;
-
-// r^T W for each 2D slice of a tensor (one d_in vector per expert) and each
-// direction, dequantizing every row once however many directions there are.
-static vecs project_slices(const tensor_ref & t, const vecs & rs, int n_threads) {
-    const int64_t d_in = t.ne[0], d_out = t.ne[1], n_slices = t.ne[2];
-    const size_t  k = rs.size();
-    vecs          out(k, std::vector<float>(n_slices * d_in));
-    for (int64_t s = 0; s < n_slices; s++) {
-        std::vector<std::vector<double>> acc(n_threads, std::vector<double>(k * d_in, 0.0));
-        parallel_for(d_out, n_threads, [&](int64_t b, int64_t e, int w) {
-            std::vector<float> row(d_in);
-            for (int64_t i = b; i < e; i++) {
-                t.dequantize_row(s * d_out + i, row.data());
-                for (size_t d = 0; d < k; d++) {
-                    double *     a  = &acc[w][d * d_in];
-                    const double ri = rs[d][i];
-                    for (int64_t j = 0; j < d_in; j++) {
-                        a[j] += ri * row[j];
-                    }
-                }
-            }
-        });
-        for (size_t d = 0; d < k; d++) {
-            for (int64_t j = 0; j < d_in; j++) {
-                double v = 0;
-                for (const auto & a : acc) {
-                    v += a[d * d_in + j];
-                }
-                out[d][s * d_in + j] = (float) v;
-            }
-        }
-    }
-    return out;
-}
-
 // r . e_t for every row of an embedding table and each direction.
 static vecs project_rows(const tensor_ref & t, const vecs & rs, int n_threads) {
     const int64_t n_embd = t.ne[0];
@@ -278,13 +243,14 @@ static lora_pair assemble(const site & s, const vecs & q, const vecs & as, doubl
 }
 
 // a pair for each output, from that output's orthonormal directions.
-static std::vector<lora_pair> build_pairs(const site & s, const std::vector<vecs> & qs, double weight, int n_threads) {
+static std::vector<lora_pair>
+build_pairs(const site & s, const std::vector<vecs> & qs, double weight, const projector & proj, int n_threads) {
     vecs flat;
     for (const auto & q : qs) {
         flat.insert(flat.end(), q.begin(), q.end());
     }
-    const bool embd = s.kind == KIND_TOKEN_EMBD;
-    const vecs as   = embd ? project_rows(*s.tensor, flat, n_threads) : project_slices(*s.tensor, flat, n_threads);
+    const bool             embd = s.kind == KIND_TOKEN_EMBD;
+    const vecs             as   = embd ? project_rows(*s.tensor, flat, n_threads) : proj.slices(*s.tensor, flat);
     std::vector<lora_pair> pairs;
     size_t                 first = 0;
     for (const auto & q : qs) {
@@ -619,13 +585,15 @@ static std::vector<std::vector<lora_pair>> build_all(const site_report & report,
                                                      const args &        a,
                                                      std::vector<site> & used) {
     std::vector<std::vector<lora_pair>> pairs(n_outputs);
-    progress                            p(a, "sites", report.sites.size());
+    const projector                     proj(a.str("--device"), n_threads);
+    fprintf(stderr, "projecting on %s\n", proj.name().c_str());
+    progress p(a, "sites", report.sites.size());
     for (size_t i = 0; i < report.sites.size(); i++) {
         const site &      s = report.sites[i];
         std::vector<vecs> qs;
         double            w;
         if (plan(s, qs, w)) {
-            auto built = build_pairs(s, qs, w, n_threads);
+            auto built = build_pairs(s, qs, w, proj, n_threads);
             for (size_t d = 0; d < built.size(); d++) {
                 pairs[d].push_back(std::move(built[d]));
             }

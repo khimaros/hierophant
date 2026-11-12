@@ -80,10 +80,37 @@ a flag on the command line always wins, and `./hierophant config MODEL`
 prints the flags a command gets from these files. `./hierophant init REPO`
 writes a new config.
 
-a build on another machine writes its config there. `make sync HOST=kairos`
-(with `REMOTE=src/hierophant` as the default checkout there) brings configs
-back, then pushes this checkout; the newer copy of a config wins, so review
-it with `git diff configs/`.
+a build on another machine writes its config there, and a launch (below)
+brings it back; the newer copy of a config wins, so review it with
+`git diff configs/`.
+
+#### on another host
+
+[nanostack](../nanostack) runs the jobs in `nanostack.toml` on a rented vast.ai
+GPU or on a host of your own (one under `[hosts]` in its config):
+
+```
+nanostack launch search --set model=qwen3.8 --gpu-ram 80 --gpu-name H100_SXM --download 93 --disk 200 --hours 3
+nanostack launch search --set model=qwen3.8 --on workstation
+nanostack attach search-qwen3.8
+```
+
+the first rents a GPU, syncs, builds, searches, pulls and destroys it; the second
+does the same on the host named workstation and rents nothing. `attach` watches either (detach with
+ctrl-b d).
+
+the job installs what the build needs, pushes this checkout and the configs,
+builds with CUDA where the host has nvcc and Vulkan otherwise, and pulls `out/`
+and the configs every 5 minutes. a rental is destroyed when the search ends or
+has cost the job's `max_usd`. CUDA results differ from Vulkan ones in the
+last digits.
+
+the model's run here (`./hierophant out MODEL` names it) goes with the push,
+so the host resumes it, keeping whatever it has made newer since. a copy never
+deletes, so one over another run of that model leaves both run ids in the
+directory, and the search there refuses to start until one is moved away. the run's cache names the model by its
+place in a hugging face cache (repo, revision and file), so the host needs the
+same revision, under any user's home.
 
 ### details
 
@@ -426,6 +453,9 @@ an adapter is only valid on the base whose SHA-256 its sidecar records.
   `attn_output,ffn_down_exps`). a kind `info` lists as unclassified can be
   added here.
 - `--type f16` halves the adapter size.
+- the projections run on a GPU when the build has one (CUDA, Vulkan, ...),
+  else on the CPU; `--device CPU` (or `CUDA0`, `Vulkan0`, as ggml names
+  them) picks one, and the build prints which it used.
 - `--split -o parts/s-{}.gguf` writes one weight-1 adapter per group and
   layer (`s-attn-12.gguf`, `s-mlp-12.gguf`, `s-embd.gguf`) for the search;
   `--split-by kind` splits by tensor kind instead (`s-ffn_down_shexp-12.gguf`).

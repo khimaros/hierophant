@@ -39,6 +39,7 @@ each command's --help lists its options.
                     searches if there is none; --search searches regardless,
                     --recipe L33-pcs8 builds that one, --name keeps a run apart
   status [MODEL]    the best so far and each round's; alone, every config
+  out MODEL         the model's directory under out/, its named runs included
   screen MODEL      the first-token screen alone, beside round 1's scores
   eval MODEL        score adapters: refusals, KL and the sidecar
   compare MODEL     score each --lora beside the best on the report's prompts
@@ -66,6 +67,7 @@ each command's --help lists its options.
 COMMANDS = {
     "build": (AUTO, (), True),
     "status": (AUTO, ("--status",), True),
+    "out": (AUTO, ("--print-out",), True),
     "screen": (AUTO, ("--screen-only",), True),
     "compare": (AUTO, ("--compare",), True),
     "accept": (AUTO, (), True),

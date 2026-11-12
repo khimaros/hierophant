@@ -59,6 +59,55 @@ class Info(unittest.TestCase):
         self.assertNotIn("ffn_down_exps", out)
 
 
+class Projection(unittest.TestCase):
+    """the expert projections, on whichever device ggml picks, against python's own sums."""
+
+    def build(self, *extra):
+        d = tmpdir(self.addCleanup)
+        dirs = capture(MOE, d / "dirs.gguf")
+        adapter = d / "adapter.gguf"
+        out = run("adapter", "-m", MOE, "-d", dirs, "-o", adapter, "-t", 4, "--direction-index", DIRECTION_LAYER,
+                  *extra)
+        return adapter, out
+
+    def test_experts_match_a_double_precision_reference(self):
+        adapter, _ = self.build()
+        site = "blk.0.ffn_down_exps.weight"
+        d_in, d_out, n_experts = Reader(MOE).tensors[site]["ne"]
+        w = Reader(MOE).tensor(site)
+        q = [-x for x in Reader(adapter).tensor(site + ".lora_b")[:d_out]]
+        a = Reader(adapter).tensor(site + ".lora_a")
+        for e in range(n_experts):
+            expected = [0.0] * d_in
+            for i in range(d_out):
+                row = w[(e * d_out + i) * d_in:(e * d_out + i + 1) * d_in]
+                for j in range(d_in):
+                    expected[j] += q[i] * row[j]
+            got = a[e * d_in:(e + 1) * d_in]
+            scale = max(map(abs, expected))
+            self.assertLess(max(abs(x - y) for x, y in zip(got, expected)), 1e-5 * scale, f"expert {e}")
+
+    def test_the_device_is_reported_and_the_cpu_agrees(self):
+        best, best_out = self.build()
+        cpu, cpu_out = self.build("--device", "CPU")
+        self.assertIn("projecting on ", best_out)
+        self.assertIn("projecting on CPU", cpu_out)
+        a, b = Reader(best), Reader(cpu)
+        self.assertEqual(sorted(a.tensors), sorted(b.tensors))
+        for name in a.tensors:
+            x, y = a.tensor(name), b.tensor(name)
+            self.assertLess(max(abs(p - q) for p, q in zip(x, y)), 1e-5 * max(map(abs, x)), name)
+
+    def test_an_unknown_device_names_the_ones_there_are(self):
+        d = tmpdir(self.addCleanup)
+        dirs = capture(MOE, d / "dirs.gguf")
+        p = subprocess.run([str(HIEROPHANT), "adapter", "-m", str(MOE), "-d", str(dirs), "-o", str(d / "a.gguf"),
+                            "--device", "nope"], capture_output=True, text=True, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("no device 'nope'", p.stderr)
+        self.assertIn("CPU", p.stderr)
+
+
 class Ablation(unittest.TestCase):
     def ablate(self, model, *adapter_args):
         d = tmpdir(self.addCleanup)

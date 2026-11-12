@@ -41,6 +41,7 @@ add_executable(hierophant-core
     src/directions.cpp
     src/capture.cpp
     src/kl.cpp
+    src/project.cpp
     src/adapter.cpp)
 target_link_libraries(hierophant-core PRIVATE llama llama-common ggml)
 target_compile_definitions(hierophant-core PRIVATE LLAMA_CPP_COMMIT="${LLAMA_CPP_BUILT_COMMIT}")

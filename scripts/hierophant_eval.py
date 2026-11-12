@@ -60,9 +60,15 @@ CUT_OFF = "(cut off while still reasoning; this is the end of its reasoning)\n"
 LOOP_NGRAM = 8  # words in a passage that, said LOOP_REPEATS times, makes a reply looped
 LOOP_REPEATS = 4
 LOW_EFFORT = "low"  # what --reasoning-effort auto asks for, where the chat template takes it
+# the eval never repeats a prompt, and saving a slot's state copies a hybrid model's whole
+# recurrent state: on qwen3.8, 32 first tokens took 5.4 s with these saves and 1.1 s without
+NO_STATE_SAVES = ("--cache-ram", "0", "--ctx-checkpoints", "0")
 # what each cached outcome depends on, besides its prompt and the adapters applied
 CACHE_SUFFIX = ".cache.jsonl"  # beside --results
 CACHE_COMMON = ("model", "system", "url", "url_model")
+HUB_REPO = "models--"  # a hugging face cache path from here on is the same in anyone's cache
+# caches written before models were keyed that way named them by absolute path, a rental's as root
+LEGACY_HUBS = ("/root/.cache/huggingface/hub", str(Path.home() / ".cache" / "huggingface" / "hub"))
 REPLY_SETTINGS = ("max_tokens", "think", "reasoning_effort", "reasoning_budget", "reasoning_budget_message",
                   "think_kwargs")
 CACHE_STAGES = {
@@ -220,16 +226,23 @@ class Cache:
     def key(parts):
         return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
 
+    def known(self, parts):
+        """the key under which parts' outcome is kept, if it is: its own, or the one a cache
+        from before model_id gave it."""
+        return next((k for k in (self.key(parts), *map(self.key, legacy_parts(parts))) if k in self.seen), None)
+
     def get(self, parts):
-        return self.seen.get(self.key(parts))
+        k = self.known(parts)
+        return self.seen[k] if k else None
 
     def memo(self, parts, fn):
         """fn's result, as json gives it back (tuples become lists, keys strings) either way."""
-        k = self.key(parts)
-        if k in self.seen:
+        known = self.known(parts)
+        if known:
             with self.lock:
                 self.reused += 1
-            return self.seen[k]
+            return self.seen[known]
+        k = self.key(parts)
         line = json.dumps({"k": k, "v": fn()})
         with self.lock:
             self.new += 1
@@ -240,9 +253,29 @@ class Cache:
         return self.seen[k]
 
 
+def model_id(path):
+    """the model as cache keys name it: inside a hugging face cache, its repo, revision and
+    file, so a run moved to another host or user keeps its results."""
+    s = str(path)
+    i = s.find(f"/{HUB_REPO}")
+    return s[i + 1:] if i >= 0 else s
+
+
+def legacy_parts(parts):
+    """parts as a cache from before model_id keyed them, once per hub it may have named."""
+    def under(x, hub):
+        if isinstance(x, str):
+            return f"{hub}/{x}" if x.startswith(HUB_REPO) else x
+        if isinstance(x, dict):
+            return {k: under(v, hub) for k, v in x.items()}
+        return [under(v, hub) for v in x] if isinstance(x, list) else x
+    return [under(parts, hub) for hub in LEGACY_HUBS]
+
+
 def settings_of(args, stage):
     """the options a stage's outcome depends on, so changing another one keeps it."""
-    return {k: str(getattr(args, k, None)) for k in CACHE_COMMON + CACHE_STAGES[stage]}
+    s = {k: str(getattr(args, k, None)) for k in CACHE_COMMON + CACHE_STAGES[stage]}
+    return {**s, "model": model_id(s["model"])}
 
 
 class Server:
@@ -270,7 +303,7 @@ class Server:
                 loras = [arg for lora in self.adapters for arg in ("--lora", str(lora))]
                 cmd = [str(a.server), "-m", str(a.model), *loras, "--lora-init-without-apply",
                        "--port", str(port), "-c", str(a.ctx * a.parallel), "-np", str(a.parallel),
-                       "-ngl", str(a.ngl), "--no-webui", "--seed", "0"]
+                       "-ngl", str(a.ngl), "--no-webui", "--seed", "0", *NO_STATE_SAVES]
                 self.log = open(a.server_log or os.devnull, "w")  # noqa: SIM115 -- lives as long as the server
                 self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
                 self.wait()
@@ -672,7 +705,7 @@ def kl_runs(args, server, scales):
     """(adapter path, scale, cache key) of each kl run over --kld-text: every adapter at
     each of its scales but 0."""
     text = sha256(args.kld_text)
-    return [(lora, s, ["kld_seq", str(args.model), server.who([(i, s)]), text, args.kld_ctx, args.kld_chunks])
+    return [(lora, s, ["kld_seq", model_id(args.model), server.who([(i, s)]), text, args.kld_ctx, args.kld_chunks])
             for i, lora in enumerate(server.adapters) for s in scales_for(scales, lora) if s]
 
 
