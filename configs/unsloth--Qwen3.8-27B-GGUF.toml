@@ -1,0 +1,25 @@
+[model]
+name = "Qwen3.8-27B"
+repo = "unsloth/Qwen3.8-27B-GGUF"
+license = "apache-2.0"
+
+[quant.Q8_0]
+file = "Qwen3.8-27B-Q8_0.gguf"
+sha256 = "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348"
+recipe = { index = 26, pcs = 8, residual = false }
+weight = 1.41
+scale = 0.99
+
+[quant.Q8_0.eval]
+refusals = 0.05
+base = 0.9833
+n = 300
+kl_first_token = 0.0969
+kl_text = 0.0963
+think = 0.0312
+think_base = 0.9375
+think_n = 128
+loops = 0.12
+full_refusals = 0.02
+full_n = 50
+llama_cpp = "8e5a58df87ab59dfceb5b961ae26691e39f30c24"

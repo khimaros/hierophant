@@ -1,0 +1,18 @@
+# jobs for ../nanostack. `nanostack launch search --set model=MODEL` searches MODEL (as
+# `hierophant build` names it) on a rental, or with `--on HOST` on a host of your own; the machine
+# a model needs is given at launch (--gpu-ram, --download, --disk, --hours).
+
+[jobs.search]
+# the final pull runs at the cap, so this sits below the real limit by its cost
+max_usd = 6.00
+session = "search"
+setup = "mkdir -p src/hierophant && { command -v rsync && command -v cmake && command -v ninja && command -v g++ && command -v tmux; } > /dev/null || { apt-get update && apt-get install -y git rsync cmake ninja-build python3 build-essential tmux; }"
+# the checkout as it is here, less what git ignores; a config is two-way, and the newer copy wins.
+# then the model's run, so the host resumes it, keeping whatever it has made newer since. a
+# host with another run of that model ends up with both run ids, and hierophant refuses it
+push = "rsync -rlptD --exclude-from=.gitignore --exclude=.git/ --exclude=configs/ --delete ./ {host}:src/hierophant/ && rsync -rtu configs/ {host}:src/hierophant/configs/ && d=$(./hierophant out {model}) && rsync -aR --update --ignore-missing-args --info=progress2 \"$d\" {host}:src/hierophant/"
+# CUDA where nvcc is, Vulkan otherwise (Colab keeps nvcc in /usr/local/cuda/bin, off default ssh PATH)
+run = "export PATH=\"$PATH:/usr/local/cuda/bin\"; cd src/hierophant && make CMAKE_ARGS=\"$(command -v nvcc > /dev/null && echo '-DGGML_CUDA=on -DCMAKE_CUDA_ARCHITECTURES=native' || echo '-DGGML_VULKAN=on')\" && make datasets && ./hierophant build {model} --progress"
+# the model's run alone: the host may hold other models' runs
+pull = "d=$(./hierophant out {model}) && rsync -aR --update \"{host}:src/hierophant/./$d\" . && rsync -rtu {host}:src/hierophant/configs/ configs/"
+logs = ["search.log:out/search-{model:name}.log"]
