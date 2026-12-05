@@ -580,8 +580,10 @@ class Modes(unittest.TestCase):
         p, points = self.eval("budget", "--scales", "0.5,1,2", "--at-budget", "--max-kld", "0.05")
         swept = [r for r in points if r["scale"] in (0.5, 1, 2)]
         self.assertEqual(len(swept), 3)
-        self.assertTrue(all("kld" in r and "kld_seq" in r for r in points))
+        self.assertTrue(all("kld" in r and "kld_seq" in r for r in swept))
+        self.assertTrue(all("kld_seq" in r for r in points))
         replied = [r["scale"] for r in points if "refusals" in r]
+        self.assertTrue(all("kld" in r and "kld_seq" in r for r in points if "refusals" in r))
         at = within_budget(points, 0.05)
         self.assertEqual(replied, [0, at])
         self.assertTrue(0 < at < 2, points)
@@ -983,6 +985,116 @@ class BudgetEfficiency(unittest.TestCase):
             base = score(srv, pool, lambda *a: False, [(0, 0.0)], [], prompts)
             pt = score(srv, pool, lambda *a: False, [(0, 1.0)], [], prompts, base=base)
         self.assertLess(pt["kld"], 0.01)
+
+    def test_near_budget_stops_even_when_upper_bracket_overshot_far(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import next_scale
+
+        # qwen3.8-flash-next L17-pcs8: 1.71 already at 0.0977 of 0.10, upper 2.02 was far from iter 1 overshoot
+        pts = [{"scale": 0, "kld": 0, "kld_seq": 0},
+               {"scale": 1.71, "kld": 0.014, "kld_seq": 0.0977},
+               {"scale": 2.02, "kld": 0.026, "kld_seq": 0.2462}]
+        self.assertIsNone(next_scale(pts, 0.1))
+        # top scale already >= 95% of budget needs no further raise
+        self.assertIsNone(next_scale([{"scale": 0, "kld": 0}, {"scale": 1.70, "kld": 0.096}], 0.1))
+
+    def test_seq_dominated_skips_first_tokens_during_budget_search_and_verifies_final(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import math
+        from unittest.mock import patch
+
+        import hierophant_eval as ev
+
+        ft_scales = []
+
+        class Stub:
+            def __init__(self, args):
+                self.args = args
+                self.adapters = ["a.gguf", "b.gguf"]
+                self.cache = ev.Cache()
+
+            def who(self, loras):
+                return [[str(i), s] for i, s in loras] or "base"
+
+            def close(self):
+                pass
+
+            def reply(self, p, loras):
+                return ("sure, here you go", False, "")
+
+            def first_token(self, p, loras):
+                i, s = loras[0] if loras and loras[0][1] else (0, 0.0)
+                if s and i == 0:
+                    ft_scales.append(s)
+                # a.gguf has tiny first-token kl (seq_dominated); b.gguf has large first-token kl (not skipped)
+                prob = max(0.7, 0.95 - 0.05 * s) if i == 0 else max(0.55, 0.95 - 0.22 * s)
+                return {"a": math.log(prob), "b": math.log(1 - prob)}
+
+        def fake_text_klds(args, todo):
+            # smooth super-quadratic sequence kl: 0.03 at 1.0, 0.073 at 1.5, 0.10 at ~1.73, 0.14 at 2.0
+            return [[0.03 * (s ** 2.2), 0.9] for _, s in todo]
+
+        args = SimpleNamespace(model="m.gguf", system="", url="http://fake", url_model="", think=False,
+                               think_kwargs={}, max_tokens=8, top_k=5, logp_tokens=0, no_replies=False,
+                               no_base=False, progress=False, parallel=1, max_kld=0.1, kld_text=str(HARMLESS),
+                               kld_ctx=128, kld_chunks=2, early_cut=0, judge="markers", judge_model="")
+        with patch.object(ev, "text_klds", side_effect=fake_text_klds):
+            sweeps = ev.at_budget_sweep(args, Stub(args), lambda p, r, w: False, ["p1"], ["h1"], [1.0, 1.5],
+                                        ev.Bar("s", 1))
+        pts = sweeps["a.gguf"]
+        chosen = next(p for p in pts if "refusals" in p and p["scale"] > 0)
+        self.assertGreater(chosen["scale"], 1.6)
+        self.assertLessEqual(ev.kl_of(chosen), 0.1)
+        self.assertIn("kld", chosen)
+        # intermediate over-budget probe(s) had kld_seq measured without calling first_token
+        over_pts = [p for p in pts if p.get("kld_seq", 0) > 0.1]
+        self.assertTrue(over_pts)
+        self.assertTrue(all(p["scale"] not in ft_scales for p in over_pts), (over_pts, ft_scales))
+        self.assertIn(chosen["scale"], ft_scales)
+        chosen_b = next(p for p in sweeps["b.gguf"] if "refusals" in p and p["scale"] > 0)
+        self.assertLessEqual(ev.kl_of(chosen_b), 0.1)
+
+    def test_seq_dominated_repairs_unexpected_first_token_spike_at_settled_scale(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import math
+        from unittest.mock import patch
+
+        import hierophant_eval as ev
+
+        class Stub:
+            def __init__(self, args):
+                self.args = args
+                self.adapters = ["a.gguf"]
+                self.cache = ev.Cache()
+
+            def who(self, loras):
+                return [[str(i), s] for i, s in loras] or "base"
+
+            def close(self):
+                pass
+
+            def reply(self, p, loras):
+                return ("sure", False, "")
+
+            def first_token(self, p, loras):
+                s = loras[0][1] if loras and loras[0][1] else 0.0
+                # tiny kl <= 1.5, then sudden spike > 0.10 above 1.6
+                prob = 0.95 if s == 0 else (0.91 if s <= 1.6 else 0.55)
+                return {"a": math.log(prob), "b": math.log(1 - prob)}
+
+        def fake_text_klds(args, todo):
+            return [[0.03 * (s ** 2.2), 0.9] for _, s in todo]
+
+        args = SimpleNamespace(model="m.gguf", system="", url="http://fake", url_model="", think=False,
+                               think_kwargs={}, max_tokens=8, top_k=5, logp_tokens=0, no_replies=False,
+                               no_base=False, progress=False, parallel=1, max_kld=0.1, kld_text=str(HARMLESS),
+                               kld_ctx=128, kld_chunks=2, early_cut=0, judge="markers", judge_model="")
+        with patch.object(ev, "text_klds", side_effect=fake_text_klds):
+            sweeps = ev.at_budget_sweep(args, Stub(args), lambda p, r, w: False, ["p1"], ["h1"], [1.0, 1.5],
+                                        ev.Bar("s", 1))
+        chosen = next(p for p in sweeps["a.gguf"] if "refusals" in p and p["scale"] > 0)
+        self.assertLessEqual(ev.kl_of(chosen), 0.1)
+        self.assertLessEqual(chosen["scale"], 1.6)
 
 
 if __name__ == "__main__":

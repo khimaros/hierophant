@@ -48,10 +48,10 @@ SCALE_TOLERANCE = 0.02  # refusal rates this close to the best count as equal
 MAX_KLD = 0.1  # default kl budget of the picked scale
 BUDGET_DIGITS = 2  # of a scale found by budget_scale, so a rerun asks for the same one
 BUDGET_RAISE = 1.5  # most a scale within the budget is raised by in one measurement
-BUDGET_CLOSE = 0.05  # relative bracket width considered settled once kl reaches BUDGET_NEAR * max_kld
-BUDGET_NEAR = 0.95  # fraction of max_kld at which a tightly bracketed in-budget scale stops refining
+BUDGET_NEAR = 0.95  # fraction of max_kld at which an in-budget scale stops refining
 BUDGET_SHRINK = 0.7  # minimum shrink factor when >= 2 positive scales are still over max_kld
 BUDGET_STEEP = 1.6  # upper kl / max_kld above which convex brackets interpolate in log-kl space
+SEQ_DOMINATES = 0.6  # skip first-token kl during budget search when kld <= SEQ_DOMINATES * kld_seq
 KLD_TRIM = 0.05  # upper tail fraction trimmed from first-token kl to suppress single-prompt outlier spikes
 EARLY_CUT_SIGMA = 3.5  # standard errors above the best on the first --early-cut prompts before stopping early
 UNMEASURED_KL = 1e6  # no prompt had a first token to compare: over any budget, and valid JSON
@@ -665,7 +665,7 @@ def saved(point):
 
 def scales_for(scales, lora):
     """the scales one adapter is scored at: its own from a {path: scales}, else every adapter's."""
-    return scales[lora] if isinstance(scales, dict) else scales
+    return scales.get(lora, []) if isinstance(scales, dict) else scales
 
 
 def describe(r):
@@ -701,11 +701,24 @@ def full_sweep(args, server, judge, harmful, harmless, scales, sweep):
     return sweeps
 
 
-def measure_kls(args, server, judge, harmful, harmless, scales, sweep, base=None):
+def seq_dominated(points):
+    """true when every measured positive scale has sequence kl comfortably above first-token kl."""
+    pos = [p for p in points if p["scale"] > 0 and "kld" in p and "kld_seq" in p]
+    return bool(pos) and all(p["kld"] <= SEQ_DOMINATES * p["kld_seq"] for p in pos)
+
+
+def measure_kls(args, server, judge, harmful, harmless, scales, sweep, base=None, seq_only=()):
     """(sweeps, base) of the first-token kl, then the kl over --kld-text, at these scales.
     llama-server and the kl over --kld-text never hold the model at the same time; when every
-    sequence kl is already cached, llama-server stays up."""
-    sweeps, base = evaluate_all(server, judge, harmful, harmless, scales, args.parallel, kl_only=True, base=base)
+    sequence kl is already cached, llama-server stays up. adapters in seq_only skip first-token
+    kl during intermediate budget probes when --kld-text clearly dominates."""
+    ft_scales = {lo: ([] if lo in seq_only else scales_for(scales, lo)) for lo in server.adapters}
+    if base is None or any(ft_scales.values()):
+        sweeps, base = evaluate_all(server, judge, harmful, harmless, ft_scales, args.parallel, kl_only=True, base=base)
+    else:
+        sweeps = {lo: [] for lo in server.adapters}
+    for lo in seq_only:
+        sweeps[lo] = [{"scale": s} for s in scales_for(scales, lo)]
     runs = kl_runs(args, server, scales) if args.kld_text else []
     if any(server.cache.get(parts) is None for *_, parts in runs):
         server.close()
@@ -741,6 +754,29 @@ def score_at_budget(args, server, judge, harmful, harmless, at, base):
     return {lora: (full[lora] if keep[lora] else [{**p, "early_cut": cut} for p in part[lora]]) for lora in at}
 
 
+def verify_settled(args, server, judge, harmful, harmless, sweeps, base, sweep):
+    """verify first-token kl on settled scales where budget search skipped it; repair any surprise overshoot."""
+    for _ in range(BUDGET_TRIES):
+        at = {lo: [s] if (s := within_budget(pts, args.max_kld)) else [] for lo, pts in sweeps.items()}
+        verify = {lo: [s for s in sc if "kld" not in next(p for p in sweeps[lo] if p["scale"] == s)]
+                  for lo, sc in at.items()}
+        if not any(verify.values()):
+            break
+        checked, _ = evaluate_all(server, judge, harmful, harmless, verify, args.parallel, kl_only=True, base=base)
+        over = {lo: [] for lo in sweeps}
+        for lo, pts in checked.items():
+            for p in pts:
+                target = next(q for q in sweeps[lo] if q["scale"] == p["scale"])
+                target.update(p)
+                if kl_of(target) > args.max_kld and (nxt := next_scale(sweeps[lo], args.max_kld)):
+                    over[lo] = [nxt]
+        if not any(over.values()):
+            break
+        measured, _ = measure_kls(args, server, judge, harmful, harmless, over, sweep, base)
+        for lo, pts in measured.items():
+            sweeps[lo] += pts
+
+
 def at_budget_sweep(args, server, judge, harmful, harmless, scales, sweep):
     """kl first: each adapter's kl at every scale, then at the scale predicted to reach
     --max-kld until one is measured within it (next_scale), then the rest of score only at
@@ -752,9 +788,11 @@ def at_budget_sweep(args, server, judge, harmful, harmless, scales, sweep):
             todo = {lora: [s] if (s := next_scale(points, args.max_kld)) else [] for lora, points in sweeps.items()}
             if not any(todo.values()):
                 break
-            measured, _ = measure_kls(args, server, judge, harmful, harmless, todo, sweep, base)
+            skip = {lo for lo, pts in sweeps.items() if todo[lo] and args.kld_text and seq_dominated(pts)}
+            measured, _ = measure_kls(args, server, judge, harmful, harmless, todo, sweep, base, skip)
             for lora, points in measured.items():
                 sweeps[lora] += points
+        verify_settled(args, server, judge, harmful, harmless, sweeps, base, sweep)
         at = {lora: [s] if (s := within_budget(points, args.max_kld)) else [] for lora, points in sweeps.items()}
         there = score_at_budget(args, server, judge, harmful, harmless, at, base)
     finally:
@@ -823,7 +861,7 @@ def sequence_klds(args, sweeps, server, runs, sweep):
 def kl_of(point):
     """the kl a budget is held to: the larger of the first-token kl and the kl over
     --kld-text, since either alone misses a recipe that keeps one of them near the base."""
-    return max(point["kld"], point.get("kld_seq", 0))
+    return max(point.get("kld", 0), point.get("kld_seq", 0))
 
 
 def budget_scale(points, max_kld):
@@ -848,7 +886,7 @@ def next_scale(points, max_kld):
     at = None
     for a, b in pairwise(pts):
         if kl_of(a) <= max_kld < kl_of(b):
-            if a["scale"] > 0 and kl_of(a) >= BUDGET_NEAR * max_kld and b["scale"] - a["scale"] <= BUDGET_CLOSE * a["scale"]:
+            if a["scale"] > 0 and kl_of(a) >= BUDGET_NEAR * max_kld:
                 return None
             if a["scale"] > 0 and kl_of(a) > 0 and kl_of(b) >= BUDGET_STEEP * max_kld:
                 t = (math.log(max_kld) - math.log(kl_of(a))) / (math.log(kl_of(b)) - math.log(kl_of(a)))
@@ -865,7 +903,7 @@ def next_scale(points, max_kld):
     if kl > max_kld:
         at = round(at - 10**-BUDGET_DIGITS, BUDGET_DIGITS)
         return at if at > 0 and at not in measured else None
-    if at < max(measured):
+    if at < max(measured) or kl >= BUDGET_NEAR * max_kld:
         return None
     raised = round(at * (min(math.sqrt(max_kld / kl), BUDGET_RAISE) if kl else BUDGET_RAISE), BUDGET_DIGITS)
     return raised if raised > at else None

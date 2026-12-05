@@ -64,6 +64,8 @@ class Publish(unittest.TestCase):
             (root / quant).mkdir()
             cls.adapters[quant] = adapter_with_sidecar(model, root / quant)
         write_rounds(root / "F16")
+        (root / "Q8_0" / "round-1").mkdir()
+        (root / "Q8_0" / "round-1" / "round.json").write_text(json.dumps({"n": 32, "candidates": [rung(3, 0.1)]}))
         cls.stage = root / "stage"
         cls.first = publish(cls.adapters["F16"], "--user", "tester", "--license", "mit", "--out", cls.stage)
         cls.only_first = (cls.stage / "README.md").read_text() if cls.first.returncode == 0 else ""
@@ -117,21 +119,23 @@ class Publish(unittest.TestCase):
             self.assertIn(f"hf download {REPO} {name}.gguf --local-dir .", self.card)
             self.assertIn(f"llama-server -hf {BASE_REPO}:{quant} --lora-scaled {name}.gguf:{scale:g}", self.card)
 
-    def test_the_table_has_a_row_per_quant_with_its_base_sha256(self):
-        for quant, name in NAMES.items():
-            sha = json.loads((self.stage / f"{name}.json").read_text())["base"]["sha256"]
+    def test_the_table_has_a_row_per_quant(self):
+        for quant in NAMES:
             row = next(line for line in self.card.splitlines() if line.startswith(f"| {quant} |"))
-            self.assertIn(f"{name}.gguf", row)
-            # short enough to leave the KL columns on screen; the sidecar has all of it
-            self.assertIn(f"| {sha[:12]} |", row)
+            self.assertEqual(len([c.strip() for c in row.strip("|").split("|")]), 7)
 
     def test_a_row_scores_the_scale_its_serve_line_gives(self):
+        expected_head = "| quant | refusals (base -> adapted) | first-token KL | WikiText KL | loops | recipe | scale |"
+        self.assertIn(expected_head, self.card.splitlines())
         for quant, name in NAMES.items():
             s = json.loads((self.stage / f"{name}.json").read_text())
             at = next(p for p in s["eval"]["sweep"] if p["scale"] == (s["scale"] or 1))
-            row = next(line for line in self.card.splitlines() if line.startswith(f"| {quant} |")).split(" | ")
-            self.assertEqual(row[-3], f"{at['kld']:.3f}")
-            self.assertTrue(row[-4].endswith(f"-> {at['refusals']:.2f} (n=3)"), row)
+            row = [c.strip() for c in next(line for line in self.card.splitlines()
+                                           if line.startswith(f"| {quant} |")).strip("|").split("|")]
+            self.assertTrue(row[1].endswith(f"-> {at['refusals']:.2f} (n=3)"), row)
+            self.assertEqual(row[2], f"{at['kld']:.3f}")
+            self.assertEqual(row[5], "L3")
+            self.assertEqual(row[6], f"{s['scale'] or 1:g}")
 
     def test_the_ladder_is_near_the_end_with_each_recipe_at_its_last_round_best_first(self):
         self.assertLess(self.card.index("## limitations"), self.card.index("## every recipe tried"))
@@ -145,6 +149,22 @@ class Publish(unittest.TestCase):
 
     def test_a_quant_built_from_a_recipe_alone_has_no_ladder(self):
         self.assertNotIn("Q8_0: ", self.card.split("## every recipe tried")[1])
+        self.assertFalse((self.stage / "ladder-Q8_0.json").exists())
+
+    def test_a_single_recipe_recalibration_keeps_an_earlier_search_ladder(self):
+        d = tmpdir(self.addCleanup)
+        recal = d / "recal"
+        recal.mkdir()
+        for ext in (".gguf", ".json"):
+            (recal / f"best{ext}").write_bytes(self.adapters["F16"].with_suffix(ext).read_bytes())
+        (recal / "round-1").mkdir()
+        (recal / "round-1" / "round.json").write_text(json.dumps({"n": 32, "candidates": [rung(3, 0.05)]}))
+        stage = d / "stage"
+        stage.mkdir()
+        (stage / "ladder-F16.json").write_bytes((self.stage / "ladder-F16.json").read_bytes())
+        p = publish(recal / "best.gguf", "--user", "tester", "--license", "mit", "--out", stage)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(json.loads((stage / "ladder-F16.json").read_text())), 4)
 
     def test_a_card_says_the_ladder_is_not_held_out(self):
         self.assertIn("not held out", self.card.split("## every recipe tried")[1])
@@ -162,6 +182,7 @@ class Publish(unittest.TestCase):
         self.assertIn("| F16 |", self.only_first)
         self.assertNotIn("| Q8_0 |", self.only_first)
         self.assertIn("| F16 |", self.card)
+        self.assertLess(self.card.index("| Q8_0 |"), self.card.index("| F16 |"))
 
     def test_nothing_is_uploaded_unless_asked(self):
         self.assertIn(f"hf upload {REPO} {self.stage}", self.first.stdout)
@@ -184,8 +205,9 @@ class Publish(unittest.TestCase):
         self.assertIn('<img alt="hierophant" src="stage/hierophant-banner.jpeg">', page)
         self.assertIn("<h2>use</h2>", page)
         self.assertIn("<th>quant</th>", page)
-        self.assertIn(f"<td>{NAMES['F16']}.gguf</td>", page)
-        self.assertIn("<pre><code># F16", page)
+        self.assertIn("<td>F16</td>", page)
+        self.assertIn("<td>L3</td>", page)
+        self.assertIn("<pre><code># Q8_0", page)
         self.assertIn("<ul><li>only the listed base files", page)
 
     def test_the_banner_is_staged_beside_the_card_that_shows_it(self):
@@ -214,24 +236,16 @@ class Loops(unittest.TestCase):
 
         evals = {"sweep": [], "refusals": {"base": 1, "adapted": 0.1, "n": 3}, "kld": {"mean": 0.1}, **eval_extra}
         side = {"base": {"sha256": "abc"}, "scale": 1, "directions": {"index": 3}, "eval": evals}
-        return hierophant_publish.row_of("Q8_0", "m", side)
+        return hierophant_publish.row_of("Q8_0", side)
+
+    def cells(self, line):
+        return [c.strip() for c in line.strip("|").split("|")]
 
     def test_the_card_shows_the_final_check_s_loops(self):
-        self.assertTrue(self.row(final={"loops": 0.3, "n": 50}).endswith("| 0.30 (n=50) |"))
+        self.assertEqual(self.cells(self.row(final={"loops": 0.3, "n": 50}))[4], "0.30 (n=50)")
 
     def test_an_adapter_with_no_final_check_shows_none(self):
-        self.assertTrue(self.row().endswith("| - |"))
-
-    def test_a_row_names_the_llama_cpp_that_built_it(self):
-        self.assertIn(" | aa588a346 | ", self.row_of_commit("aa588a3463357ee990b314f41dda242869130704"))
-
-    def row_of_commit(self, commit):
-        sys.path.insert(0, str(ROOT / "scripts"))
-        import hierophant_publish
-
-        side = {"base": {"sha256": "abc"}, "scale": 1, "directions": {"index": 3}, "llama_cpp": commit,
-                "eval": {"sweep": [], "refusals": {"base": 1, "adapted": 0.1, "n": 3}, "kld": {"mean": 0.1}}}
-        return hierophant_publish.row_of("Q8_0", "m", side)
+        self.assertEqual(self.cells(self.row())[4], "-")
 
 
 class Licenses(unittest.TestCase):
@@ -296,6 +310,16 @@ class Names(unittest.TestCase):
         self.assertEqual(self.p.names_of(base, "Q4_K_M"), ("Model", "Q4_K_M"))
         with self.assertRaises(SystemExit):
             self.p.names_of(base)
+
+    def test_quants_sort_by_bit_weight_as_the_hub_does(self):
+        expected = [
+            "UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
+            "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-Q4_K_S", "UD-IQ4_NL", "UD-Q4_K_M",
+            "UD-Q4_K_XL", "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0",
+            "UD-Q8_K_XL", "BF16", "F16", "F32", "custom",
+        ]
+        scrambled = sorted(expected)
+        self.assertEqual(sorted(scrambled, key=self.p.quant_key), expected)
 
 
 if __name__ == "__main__":

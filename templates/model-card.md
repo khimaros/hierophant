@@ -29,8 +29,8 @@ and apply it per request, so one server answers both ways.
 
 ## adapters
 
-| quant | adapter | base file SHA-256 | llama.cpp | scale | recipe | refusals (base -> adapted) | first-token KL | WikiText KL | loops |
-|---|---|---|---|---|---|---|---|---|---|
+| quant | refusals (base -> adapted) | first-token KL | WikiText KL | loops | recipe | scale |
+|---|---|---|---|---|---|---|
 {rows}
 
 refusals are counted with thinking off on held-out prompts the recipe was not chosen

@@ -408,7 +408,12 @@ small r component.
   adapter with no point of its own, and a rebuild of the best's recipe
   replaces it only by beating it. the
   server is stopped for each KL run and
-  started again after. `--logp-tokens 0` drops reply_logp (a request per
+  started again after. an in-budget point already at `BUDGET_NEAR` (0.95) of
+  `--max-kld` stops refining without needing a tight upper bracket, and when
+  every measured scale has first-token KL at most `SEQ_DOMINATES` (0.6) of
+  WikiText KL, intermediate budget tries measure WikiText KL alone and verify
+  first-token KL once at the settled scale (repairing any surprise overshoot).
+  `--logp-tokens 0` drops reply_logp (a request per
   token, the slowest stage) and `--no-replies` drops the replies, for a
   screen on one-token requests alone.
 - `--progress` bars (`scripts/progress.py`, `progress` in `src/util.h`, one
