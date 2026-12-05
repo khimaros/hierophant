@@ -59,15 +59,6 @@ def load_machine(path=None):
     return tomllib.loads(path.read_text()) if path.exists() else {}
 
 
-def find_config(name, configs):
-    """the stem of the one config whose file name holds name, case aside."""
-    found = [stem for stem in configs if name.lower() in stem.lower()]
-    if len(found) != 1:
-        raise ConfigError(f"{name} matches {', '.join(found)}" if found else
-                          f"no config matches {name}: known are {', '.join(configs) or 'none'}")
-    return found[0]
-
-
 def config_of_repo(repo, configs):
     """the stem of the config of a hub repo, or None."""
     return next((stem for stem, c in configs.items() if c["model"]["repo"] == repo), None)
@@ -84,14 +75,12 @@ def quant_of(stem, config, quant):
 
 
 def resolve(model, quant, configs):
-    """(flags naming the base, its config or None) for a command line's MODEL: a file, a
-    hub repo, or any unique part of a config's name."""
+    """(flags naming the base, its config or None) for a command line's MODEL: a .gguf
+    file or a hub repo REPO[:QUANT]."""
     if model.endswith(".gguf") or Path(model).exists():
         return ["-m", model], None
     if "/" not in model:
-        stem = find_config(model, configs)
-        config = configs[stem]
-        return ["--hf-repo", f"{config['model']['repo']}:{quant_of(stem, config, quant)}"], config
+        raise ConfigError(f"MODEL must be a .gguf file or REPO[:QUANT], got {model}")
     repo, _, tag = model.partition(":")
     stem = config_of_repo(repo, configs)
     tag = quant or tag

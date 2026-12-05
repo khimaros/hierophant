@@ -51,13 +51,12 @@ llama-server -hf unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS -ngl 99 \
 ### config
 
 `configs/<org>--<repo>.toml` holds what is known about one model, with a
-table per quant: its recipe, weight, scale and scores. MODEL can be any
-unique part of a config's name, and `--quant` picks a quant where it has
-several:
+table per quant: its recipe, weight, scale and scores. MODEL is `REPO[:QUANT]`
+or a `.gguf` file, and `--quant` picks a quant where the config has several:
 
 ```
-./hierophant build qwen3.8
-./hierophant status qwen3.8
+./hierophant build unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS
+./hierophant status unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS
 ./hierophant status
 ```
 
@@ -96,9 +95,9 @@ brings it back; the newer copy of a config wins, so review it with
 GPU or on a host of your own (one under `[hosts]` in its config):
 
 ```
-nanostack launch search --set model=qwen3.8 --gpu-ram 80 --gpu-name H100_SXM --download 93 --disk 200 --hours 3
-nanostack launch search --set model=qwen3.8 --on workstation
-nanostack attach search-qwen3.8
+nanostack launch search --set model=unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS --gpu-ram 80 --gpu-name H100_SXM --download 93 --disk 200 --hours 3
+nanostack launch search --set model=unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS --on workstation
+nanostack attach search-unsloth-Qwen3.8-Flash-Next-GGUF-UD-IQ4_XS
 ```
 
 the first rents a GPU, syncs, builds, searches, pulls and destroys it; the second
@@ -336,7 +335,7 @@ per model, one adapter per base quant, each named after the quant its
 sidecar says it was built from (an adapter is exact only for that file):
 
 ```
-./hierophant publish qwen3.8
+./hierophant publish unsloth/Qwen3.8-Flash-Next-GGUF
 ./hierophant publish unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS
 ./hierophant publish out/unsloth--Qwen3.8-Flash-Next-GGUF--UD-IQ4_XS/best.gguf --user khimaros --license apache-2.0
 ```
@@ -593,12 +592,12 @@ current directory. `--name RUN` keeps a run apart in `OUT/runs/RUN`, reusing
 takes it too.
 
 ```
-./hierophant compare qwen3.8 --lora other.gguf     # beside the best, on the report's prompts
-./hierophant accept qwen3.8 L31-pcs8-res           # any recipe a report scored
-./hierophant verify qwen3.8                        # rebuild from nothing, beside the recorded scores
-./hierophant serve qwen3.8 -- --port 8080          # the rest goes to llama-server
-./hierophant chat qwen3.8                          # the same adapter in llama-cli
-./hierophant prune qwen3.8                         # list what no round will read; --yes deletes it
+./hierophant compare unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS --lora other.gguf   # beside the best, on the report's prompts
+./hierophant accept unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS L31-pcs8-res         # any recipe a report scored
+./hierophant verify unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS                      # rebuild from nothing, beside the recorded scores
+./hierophant serve unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS -- --port 8080        # the rest goes to llama-server
+./hierophant chat unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS                        # the same adapter in llama-cli
+./hierophant prune unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS                       # list what no round will read; --yes deletes it
 ```
 
 a finished round's adapters are deleted as it is recorded, since no later

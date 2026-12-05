@@ -23,41 +23,26 @@ def cli(*args, home=None):
 
 
 class Resolve(unittest.TestCase):
-    def test_part_of_a_name_finds_its_config_and_only_quant(self):
-        self.assertEqual(config.resolve("lf", "", CONFIGS), (["--hf-repo", "org/LFM-GGUF:Q8_0"], LFM))
+    def test_a_repo_finds_its_config_and_only_quant(self):
+        self.assertEqual(config.resolve("org/LFM-GGUF", "", CONFIGS), (["--hf-repo", "org/LFM-GGUF:Q8_0"], LFM))
 
-    def test_case_does_not_matter(self):
-        self.assertEqual(config.resolve("LFM", "", CONFIGS)[1], LFM)
-
-    def test_quant_chooses_among_several(self):
-        self.assertEqual(config.resolve("qwen", "Q4_K_M", CONFIGS)[0], ["--hf-repo", "org/Qwen-GGUF:Q4_K_M"])
-
-    def test_several_quants_need_one_named(self):
-        with self.assertRaisesRegex(config.ConfigError, "--quant: it knows Q8_0, Q4_K_M"):
-            config.resolve("qwen", "", CONFIGS)
-
-    def test_a_quant_not_in_the_config_is_allowed(self):
-        # how a recipe gets built for another quant
-        self.assertEqual(config.resolve("lfm", "Q4_0", CONFIGS)[0], ["--hf-repo", "org/LFM-GGUF:Q4_0"])
-
-    def test_a_name_matching_two_says_which(self):
-        with self.assertRaisesRegex(config.ConfigError, "matches lfm-x, qwen-a"):
-            config.resolve("-", "", {"lfm-x": LFM, "qwen-a": QWEN})
-
-    def test_a_name_matching_none_lists_the_known(self):
-        with self.assertRaisesRegex(config.ConfigError, "no config matches nope: known are qwen-a, lfm"):
-            config.resolve("nope", "", CONFIGS)
-
-    def test_a_repo_still_works_and_finds_its_config(self):
+    def test_a_repo_with_quant_finds_its_config(self):
         self.assertEqual(config.resolve("org/LFM-GGUF:Q8_0", "", CONFIGS), (["--hf-repo", "org/LFM-GGUF:Q8_0"], LFM))
 
-    def test_a_repo_with_a_config_takes_its_only_quant(self):
-        # bare, llama.cpp picks a quant of its own and the run's directory loses its quant
-        self.assertEqual(config.resolve("org/LFM-GGUF", "", CONFIGS), (["--hf-repo", "org/LFM-GGUF:Q8_0"], LFM))
+    def test_quant_chooses_among_several(self):
+        self.assertEqual(config.resolve("org/Qwen-GGUF", "Q4_K_M", CONFIGS)[0], ["--hf-repo", "org/Qwen-GGUF:Q4_K_M"])
 
     def test_a_repo_with_several_quants_needs_one_named(self):
         with self.assertRaisesRegex(config.ConfigError, "--quant: it knows Q8_0, Q4_K_M"):
             config.resolve("org/Qwen-GGUF", "", CONFIGS)
+
+    def test_a_quant_not_in_the_config_is_allowed(self):
+        # how a recipe gets built for another quant
+        self.assertEqual(config.resolve("org/LFM-GGUF", "Q4_0", CONFIGS)[0], ["--hf-repo", "org/LFM-GGUF:Q4_0"])
+
+    def test_bare_short_name_is_rejected(self):
+        with self.assertRaisesRegex(config.ConfigError, r"REPO\[:QUANT\]"):
+            config.resolve("qwen", "", CONFIGS)
 
     def test_a_repo_without_a_config(self):
         self.assertEqual(config.resolve("org/other-GGUF", "Q8_0", CONFIGS), (["--hf-repo", "org/other-GGUF:Q8_0"], None))
@@ -200,15 +185,15 @@ class Recipes(unittest.TestCase):
         return subprocess.run([str(CLI), *args], capture_output=True, text=True, check=False, env=self.env)
 
     def test_build_follows_the_accepted_recipe(self):
-        self.assertIn("--recipe L15-pcs8 --recipe-weight 1.54", self.cli("config", "my-model").stdout)
+        self.assertIn("--recipe L15-pcs8 --recipe-weight 1.54", self.cli("config", "org/My-Model-GGUF").stdout)
 
     def test_another_quant_follows_it_too(self):
-        got = self.cli("config", "my-model", "--quant", "Q4_0").stdout
+        got = self.cli("config", "org/My-Model-GGUF", "--quant", "Q4_0").stdout
         self.assertIn("--recipe L15-pcs8", got)
         self.assertIn("--hf-repo org/My-Model-GGUF:Q4_0", got)
 
     def test_search_overrides_it_and_stays_out_of_the_tools_flags(self):
-        got = self.cli("config", "my-model", "--search").stdout
+        got = self.cli("config", "org/My-Model-GGUF", "--search").stdout
         self.assertNotIn("--recipe", got)
         self.assertNotIn("--search", got)
 
@@ -308,15 +293,15 @@ class Commands(unittest.TestCase):
             self.assertEqual(stem, c["model"]["repo"].replace("/", "--"))
             self.assertTrue(c["quant"])
 
-    def test_a_config_name_reaches_the_default_directory(self):
-        p = cli("status", "qwen3.8")
+    def test_a_repo_reaches_the_default_directory(self):
+        p = cli("out", "unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("no best.txt in out/unsloth--Qwen3.8-Flash-Next-GGUF--UD-IQ4_XS yet", p.stdout)
+        self.assertEqual(p.stdout.strip(), "out/unsloth--Qwen3.8-Flash-Next-GGUF--UD-IQ4_XS")
 
-    def test_a_name_matching_two_fails_before_any_tool_runs(self):
-        p = cli("status", "qwen3.5")
+    def test_a_bare_short_name_fails_before_any_tool_runs(self):
+        p = cli("status", "qwen3.8")
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn("matches", p.stderr)
+        self.assertIn("REPO[:QUANT]", p.stderr)
 
     def test_status_alone_lists_every_config(self):
         p = cli("status")
@@ -327,7 +312,7 @@ class Commands(unittest.TestCase):
         home = tmpdir(self.addCleanup)
         (home / "hierophant").mkdir()
         (home / "hierophant" / "config.toml").write_text("[defaults]\nngl = 99\nparallel = 32\n")
-        p = cli("config", "qwen3.8", "--quant", "UD-IQ4_XS", "-np", "4", home=home)
+        p = cli("config", "unsloth/Qwen3.8-Flash-Next-GGUF", "--quant", "UD-IQ4_XS", "-np", "4", home=home)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertRegex(p.stdout, r"-ngl 99 -np 32 .*-np 4")
 

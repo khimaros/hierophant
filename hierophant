@@ -13,7 +13,6 @@ sys.path.insert(0, str(SCRIPTS))
 from hierophant_config import (
     ConfigError,
     config_of_repo,
-    find_config,
     init,
     load_configs,
     load_machine,
@@ -31,8 +30,8 @@ CORE = ROOT / "build" / "bin" / "hierophant-core"
 AUTO, EVAL = "hierophant_auto.py", "hierophant_eval.py"
 USAGE = """usage: hierophant <command> [MODEL] [--quant Q] [options]
 
-MODEL is any unique part of a name in configs/, a .gguf file or REPO[:QUANT];
--m and --hf-repo work as well. --quant is needed where a config has several.
+MODEL is REPO[:QUANT] or a .gguf file; -m and --hf-repo work as well.
+--quant is needed where a config has several quants and REPO omits :QUANT.
 each command's --help lists its options.
 
   init REPO         write configs/<org>--<repo>.toml
@@ -147,8 +146,10 @@ def publish_line(args):
     quant, args = take_flag(args, "--quant")
     name, args = take_flag(args, "--name")
     model, _, tag = args[0].partition(":")
+    if "/" not in model:
+        raise ConfigError(f"MODEL must be a .gguf file or REPO[:QUANT], got {args[0]}")
     configs = load_configs()
-    stem = config_of_repo(model, configs) if "/" in model else find_config(model, configs)
+    stem = config_of_repo(model, configs)
     if stem:
         return [*publish_args(stem, configs[stem], load_machine(), quant or tag, name), *args[1:]]
     if not quant and not tag:
