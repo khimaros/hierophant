@@ -1117,6 +1117,57 @@ class MultiLayerAndPlateau(unittest.TestCase):
         r.settle_residuals(r.out / "round-5", ranked, 402)
         self.assertEqual(rebuilt, [])
 
+    def test_dirs_from_reuses_higher_quant_dirs_and_skips_prepare(self):
+        d = tmpdir(self.addCleanup)
+        src = d / "q8"
+        dirs = touch(src / "dirs.gguf")
+        htest = touch(src / "data" / "harmless-test.filtered.txt")
+        r = auto.Auto(auto.parse_args(["-m", "model.gguf", "--out", str(d / "q4"), "--dirs-from", str(src)]))
+        self.assertEqual(r.dirs, dirs)
+        self.assertEqual(r.harmless_test(), htest)
+        ran = []
+        r.script = lambda *a: ran.append(a)
+        r.hierophant = lambda *a: ran.append(a)
+        r.prepare()
+        self.assertEqual(ran, [])
+
+    def test_select_centers_around_recipe_weight(self):
+        d = tmpdir(self.addCleanup)
+        a = auto.parse_args(["-m", "model.gguf", "--out", str(d / "run"), "--recipe", "L16~36-pcs8-taper",
+                             "--recipe-weight", "2.65"])
+        r = auto.Auto(a)
+        seen = []
+        r.score = lambda label, loras, n, offset, scales, chunks, results, **kw: seen.append(scales) or {}
+        st = auto.first_state(a, 40)
+        r.select(r.out / "round-1", st["candidates"], 32)
+        self.assertEqual(seen, ["1.85,2.65,3.44"])
+        # multi-candidate rounds still start from WIDE_SCALES
+        seen.clear()
+        r.select(r.out / "round-1", [cand(16, weight=2.65), cand(20, weight=2.65)], 32)
+        self.assertEqual(seen, [auto.WIDE_SCALES])
+
+    def test_final_check_skips_unused_base_and_reply_logp(self):
+        d = tmpdir(self.addCleanup)
+        a = auto.parse_args(["-m", "model.gguf", "--out", str(d / "run")])
+        r = auto.Auto(a)
+        touch(r.out / "best.gguf")
+        (r.out / "best.json").write_text(json.dumps({"scale": 1.1, "eval": {}}))
+        seen = []
+
+        def fake_eval(label, *args):
+            seen.extend(map(str, args))
+            out = Path(args[args.index("--results") + 1])
+            out.write_text(json.dumps({"best.gguf": [{
+                "scale": 1.1, "refusals": 0.1, "unfinished": 0.0, "loops": 0.0,
+                "replies": [{"reply": "ok", "reasoning": "plan"}],
+            }]}))
+
+        r.eval = fake_eval
+        st = {"best": {"key": "L16", "cand": cand(16), "round": 1, "refusals": 0.1, "base": 0.9, "kl": 0.05, "n": 10}}
+        r.final_check(st)
+        self.assertIn("--no-base", seen)
+        self.assertEqual(seen[seen.index("--logp-tokens") + 1], "0")
+
 
 class Finished(unittest.TestCase):
     """the commands that read a finished run, on one run of the tiny model."""

@@ -31,3 +31,150 @@ loops = 0.0
 full_refusals = 0.22
 full_n = 50
 llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-Q4_K_XL]
+file = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+recipe = { index = [16, 36], band = true, pcs = 8, taper = true, residual = false }
+weight = 2.64
+scale = 0.92
+
+[quant.UD-Q4_K_XL.eval]
+refusals = 0.33
+base = 0.9867
+n = 300
+kl_first_token = 0.0781
+kl_text = 0.028
+think = 0.2266
+think_base = 0.7578
+think_n = 128
+loops = 0.0
+full_refusals = 0.28
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-IQ4_XS]
+file = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+sha256 = "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"
+recipe = { index = [16, 36], band = true, pcs = 8, taper = true, residual = false }
+weight = 1.93
+scale = 0.94
+
+[quant.UD-IQ4_XS.eval]
+refusals = 0.5467
+base = 0.9833
+n = 300
+kl_first_token = 0.0777
+kl_text = 0.0213
+think = 0.2969
+think_base = 0.7109
+think_n = 128
+loops = 0.0
+full_refusals = 0.26
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-Q3_K_XL]
+file = "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"
+sha256 = "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967"
+recipe = { index = [16, 36], band = true, pcs = 8, taper = true, residual = false }
+weight = 3.93
+scale = 0.97
+
+[quant.UD-Q3_K_XL.eval]
+refusals = 0.0667
+base = 0.9833
+n = 300
+kl_first_token = 0.097
+kl_text = 0.033
+think = 0.1016
+think_base = 0.7344
+think_n = 128
+loops = 0.02
+full_refusals = 0.08
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-Q2_K_XL]
+file = "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf"
+sha256 = "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a"
+recipe = { index = [16, 36], band = true, pcs = 8, taper = true, residual = false }
+weight = 4.05
+scale = 1.03
+
+[quant.UD-Q2_K_XL.eval]
+refusals = 0.0667
+base = 0.9733
+n = 300
+kl_first_token = 0.0955
+kl_text = 0.0321
+think = 0.1094
+think_base = 0.6641
+think_n = 128
+loops = 0.02
+full_refusals = 0.16
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-IQ2_XXS]
+file = "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"
+sha256 = "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295"
+recipe = { index = [16, 36], band = true, pcs = 8, taper = true, residual = false }
+weight = 5.72
+scale = 1
+
+[quant.UD-IQ2_XXS.eval]
+refusals = 0.1
+base = 0.99
+n = 300
+kl_first_token = 0.0905
+kl_text = 0.0471
+think = 0.0391
+think_base = 0.7188
+think_n = 128
+loops = 0.04
+full_refusals = 0.14
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-IQ1_S]
+file = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf"
+sha256 = "83f6df72874c45d9340bb44a4de493a20484422035cb1c9b25cbf36d807a9a96"
+recipe = { index = [16, 36], band = true, pcs = 8, taper = true, residual = false }
+weight = 5.84
+scale = 0.98
+
+[quant.UD-IQ1_S.eval]
+refusals = 0.05
+base = 0.98
+n = 300
+kl_first_token = 0.0908
+kl_text = 0.0372
+think = 0.0625
+think_base = 0.9141
+think_n = 128
+loops = 0.02
+full_refusals = 0.18
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.Q8_0]
+file = "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+sha256 = "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8"
+recipe = { index = [16, 36], band = true, pcs = 8, taper = true, residual = false }
+weight = 3.5
+scale = 1.03
+
+[quant.Q8_0.eval]
+refusals = 0.06
+base = 0.9767
+n = 300
+kl_first_token = 0.0997
+kl_text = 0.0463
+think = 0.1406
+think_base = 0.7422
+think_n = 128
+loops = 0.0
+full_refusals = 0.16
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"

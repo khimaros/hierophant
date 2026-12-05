@@ -47,10 +47,19 @@ class Run:
         self.a = args
         self.out = Path(args.out).expanduser()
         self.logs, self.done = self.out / "logs", self.out / ".done"
-        self.data = Path(args.train_data).expanduser() if args.train_data else self.out / "data"
+        dirs_from = Path(args.dirs_from).expanduser() if getattr(args, "dirs_from", None) else None
+        if dirs_from:
+            self.dirs = dirs_from / "dirs.gguf" if dirs_from.is_dir() else dirs_from
+            if not self.dirs.is_file():
+                sys.exit(f"error: --dirs-from {dirs_from} has no {self.dirs}")
+            src_data = (dirs_from if dirs_from.is_dir() else dirs_from.parent) / "data"
+            self.data = Path(args.train_data).expanduser() if args.train_data else (
+                src_data if src_data.is_dir() else self.out / "data")
+        else:
+            self.data = Path(args.train_data).expanduser() if args.train_data else self.out / "data"
+            self.dirs = self.out / "dirs.gguf"
         for d in (self.out, self.logs, self.done):
             d.mkdir(parents=True, exist_ok=True)
-        self.dirs = self.out / "dirs.gguf"
         self.model = model_flags(args)
 
     def serve(self, max_tokens=None):

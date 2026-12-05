@@ -67,6 +67,7 @@ RESIDUAL_SURVIVORS = 8  # halving adds residuals once this few survive: each nee
 # point, and six were most of a round on qwen3.8
 WIDE_SCALES = "1,1.5"
 NARROW_SCALES = "0.85,1,1.15"  # around the weight a candidate carries
+RECIPE_SCALE_FACTORS = (0.7, 1.0, 1.3)  # single-candidate select sweep centered on a carried/recipe weight
 PCS = (0, 4, 8, 16)  # harmless principal components a direction may be kept orthogonal to
 START_FRACS = (0.0, 0.25, 0.375, 0.5)  # layer-window starts, as fractions of depth (0: uniform + embd)
 RESCUE_START_FRACS = (0.25, 0.375)  # layer windows tried when uniform weights collapse to scale 0
@@ -636,6 +637,9 @@ class Auto(Run):
 
     def prepare(self):
         print("== prepare", flush=True)
+        if getattr(self.a, "dirs_from", None):
+            print(f"using directions from {self.dirs}", flush=True)
+            return
         for step, fn in (("filter", step_filter), ("capture", step_capture)):
             ready = step != "filter" or self.a.no_filter or bool(self.a.train_data) or \
                 (self.data / "harmless-test.filtered.txt").exists()
@@ -741,7 +745,7 @@ class Auto(Run):
         self.round_bar.stage("select")
         loras = [self.root / "adapters" / f"{key(c)}.gguf" for c in cands]
         extra = (*SELECT_ONLY, *(("--early-cut", EARLY_CUT) if n >= 2 * EARLY_CUT and len(cands) > 1 else ()))
-        return self.score(self.step_of(d), loras, n, SELECT_OFFSET, WIDE_SCALES, SELECT_CHUNKS,
+        return self.score(self.step_of(d), loras, n, SELECT_OFFSET, select_scales(cands), SELECT_CHUNKS,
                           d / "select.json", extra=extra)
 
     def report(self, d, leader, best, n, rnd):
@@ -801,8 +805,8 @@ class Auto(Run):
                         "--harmful", confirm_sets(), "--harmless", self.harmless_test(), "--limit", n,
                         "--harmless-offset", 0, "--harmless-limit", 0, "--scales", f"{scale:g}",
                         "--think", "--reasoning-effort", a.think_effort, *budget,
-                        "--think-kwargs", json.dumps(a.think_kwargs), "--judge", a.judge, "--no-sidecar",
-                        "--results", part, "--server-log", self.logs / f"server-{label}-think.log")
+                        "--think-kwargs", json.dumps(a.think_kwargs), "--judge", a.judge, "--logp-tokens", 0,
+                        "--no-sidecar", "--results", part, "--server-log", self.logs / f"server-{label}-think.log")
             sweeps |= json.loads(part.read_text())
             part.unlink()
         (rd / "think.json").write_text(json.dumps(sweeps, indent=2) + "\n")
@@ -891,7 +895,7 @@ class Auto(Run):
         self.eval("final", *self.serve(self.a.think_max_tokens), "--lora", d / "best.gguf",
                     "--harmful", confirm_sets(), "--harmless", self.harmless_test(), "--limit", self.a.think_limit,
                     "--harmless-offset", 0, "--harmless-limit", 0, "--scales", f"{scale:g}", "--think", *sflags,
-                    "--judge", "self",
+                    "--judge", "self", "--no-base", "--logp-tokens", 0,
                     "--no-sidecar", "--results", d / "think.json", "--server-log", self.logs / "server-final.log")
         p = next(p for p in json.loads((d / "think.json").read_text())["best.gguf"] if p["scale"] != 0)
         scores = {"n": self.a.think_limit, "markers": mean_of(marked(r) for r in p["replies"]), "reasoned": reasoned(p),
@@ -924,6 +928,15 @@ class Auto(Run):
                     "--judge", a.judge, *([] if sidecars else ["--no-sidecar"]),
                     "--results", results, "--server-log", self.logs / f"server-{label}.log")
         return json.loads(results.read_text())
+
+
+def select_scales(cands):
+    """initial scales for select(): centered on a carried/recipe weight when one candidate
+    has a non-unit weight, else WIDE_SCALES."""
+    if len(cands) == 1 and cands[0]["weight"] != 1.0:
+        w = cands[0]["weight"]
+        return ",".join(f"{round(w * f, 2):g}" for f in RECIPE_SCALE_FACTORS)
+    return WIDE_SCALES
 
 
 def rank(cands, sweeps, budget):
@@ -1146,6 +1159,8 @@ def parse_args(argv):
     p.add_argument("--screen-keep", type=int, default=SCREEN_KEEP)
     p.add_argument("--screen-prompts", type=int, default=SCREEN_PROMPTS)
     p.add_argument("--train-data", help="filtered training sets from another run's OUT/data")
+    p.add_argument("--dirs-from",
+                   help="reuse dirs.gguf (and sibling data/ when present) from a higher-quant run, skipping prepare")
     g = p.add_argument_group("effort")
     g.add_argument("--first-prompts", type=int, default=FIRST_PROMPTS, help="round 1's prompts, doubled each round")
     g.add_argument("--beam", type=int, default=BEAM,

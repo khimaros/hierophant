@@ -23,6 +23,13 @@
   the SHA-256 in `data/manifest.json`; commit only the manifest, and bump a
   pin with `hierophant data fetch --update` deliberately, as with llama.cpp.
 - bug fixes start with a failing test.
+- use fully qualified `REPO[:QUANT]` names or `.gguf` file paths in CLI
+  commands, docs, and tests; do not rely on substring matching.
+- multi-quant release SOP: search once on a high-precision quant, capture
+  `dirs.gguf` on the highest quant that fits (for example `Q8_0`), build every
+  lower quant against that `dirs.gguf` with `--dirs-from` so each gets exact
+  per-quant weights, KL-budget calibration, held-out report, and `final_check`,
+  then publish all accepted quants together with `hierophant publish REPO`.
 - output, comments and docs are lowercase ASCII, with acronyms in capitals
   (KL, LoRA, GGUF, HF, JSON, SHA-256). flags, file names, keys and code keep
   their own spelling.

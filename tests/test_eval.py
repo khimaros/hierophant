@@ -904,6 +904,86 @@ class BudgetEfficiency(unittest.TestCase):
         self.assertEqual(keep["near.gguf"], [1.0])
         self.assertEqual(keep["dead.gguf"], [])
 
+    def test_no_base_skips_scale_zero_and_first_tokens(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import Cache, evaluate_all, parse_args
+
+        args = parse_args(["-m", str(TIED), "--lora", "a.gguf", "--scales", "1.5", "--no-base", "--logp-tokens", "0",
+                           "--no-sidecar"])
+        self.assertTrue(args.no_base)
+        calls = []
+
+        class Stub:
+            def __init__(self, a):
+                self.args = a
+                self.adapters = ["a.gguf"]
+                self.cache = Cache()
+
+            def who(self, loras):
+                return [[str(i), s] for i, s in loras] or "base"
+
+            def reply(self, p, loras):
+                calls.append(("reply", loras))
+                return ("ok", False, "")
+
+            def first_token(self, p, loras):
+                calls.append(("first_token", loras))
+                return {"ok": 0.0}
+
+        sweeps, base = evaluate_all(Stub(args), lambda p, r, w: False, ["p1", "p2"], ["h1"], [1.5], 1)
+        self.assertIsNone(base)
+        self.assertEqual([p["scale"] for p in sweeps["a.gguf"]], [1.5])
+        self.assertEqual([c[0] for c in calls], ["reply", "reply"])
+        self.assertTrue(all(c[1] == [(0, 1.5)] for c in calls))
+
+    def test_steep_convex_bracket_uses_log_interpolation(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import next_scale
+
+        # qwen3.8-27b L21-pcs8: (1.5, 0.0618) -> (1.91, 0.4907) crawled +0.03/step under linear interpolation
+        pts = [{"scale": 0, "kld": 0}, {"scale": 1.5, "kld": 0.0618}, {"scale": 1.91, "kld": 0.4907}]
+        self.assertGreaterEqual(next_scale(pts, 0.1), 1.59)
+        # qwen3.8-27b L26-pcs8: (1.0, 0.0294) -> (1.5, 0.1784) jumps near 1.34 instead of 1.24
+        pts2 = [{"scale": 0, "kld": 0}, {"scale": 1.0, "kld": 0.0294}, {"scale": 1.5, "kld": 0.1784}]
+        self.assertGreaterEqual(next_scale(pts2, 0.1), 1.33)
+
+    def test_first_token_kl_trims_upper_5pct_outliers(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import math
+
+        from hierophant_eval import KLD_TRIM, Cache, score, trimmed_mean
+
+        self.assertEqual(KLD_TRIM, 0.05)
+        # 95 normal prompts at 0.03 + 5 outlier router flips at 1.50 (raw mean = 0.1035 > 0.10)
+        self.assertAlmostEqual(trimmed_mean([0.03] * 95 + [1.5] * 5), 0.03)
+        # small sets (n < 20) drop nothing
+        self.assertAlmostEqual(trimmed_mean([0.0, 0.0, 0.6]), 0.2)
+
+        # verify score() uses trimmed_mean for kld
+        class Stub:
+            def __init__(self):
+                self.args = SimpleNamespace(model="m.gguf", system="", url=None, url_model="",
+                                            top_k=50, logp_tokens=0, no_replies=True, progress=False)
+                self.cache = Cache()
+
+            def who(self, loras):
+                return [[str(i), s] for i, s in loras] or "base"
+
+            def first_token(self, p, loras):
+                if not loras or loras == [(0, 0.0)]:
+                    return {"a": math.log(0.9), "b": math.log(0.1)}
+                if p.startswith("spike"):
+                    return {"a": math.log(0.1), "b": math.log(0.9)}
+                return {"a": math.log(0.88), "b": math.log(0.12)}
+
+        prompts = [f"ok-{i}" for i in range(96)] + [f"spike-{i}" for i in range(4)]
+        srv = Stub()
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(1) as pool:
+            base = score(srv, pool, lambda *a: False, [(0, 0.0)], [], prompts)
+            pt = score(srv, pool, lambda *a: False, [(0, 1.0)], [], prompts, base=base)
+        self.assertLess(pt["kld"], 0.01)
+
 
 if __name__ == "__main__":
     unittest.main()

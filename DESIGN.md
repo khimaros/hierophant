@@ -170,6 +170,22 @@ small r component.
     server. only `report` builds the leader at its calibrated weight so
     `best.gguf` runs at scale 1. residual captures apply the same weight-1
     base adapter via `--lora-scale` instead of building a separate `under.gguf`.
+  - multi-quant SOP (`--dirs-from PATH`): capture `dirs.gguf` from the highest
+    quant that fits cleanly (for example `Q8_0`), run `--search` once on a high
+    quant to accept the recipe, then build every lower quant with
+    `--dirs-from <HIGH_QUANT_OUT>` (which reuses its `dirs.gguf` and sibling
+    `data/`, skipping `filter` and `capture`). cross-quant measurements on
+    `Qwen4-35B-A3B` established three rules: (1) uncalibrated cross-quant reuse
+    fails because the KL-budget scale shifts over 3x across precisions (`0.75`
+    on `UD-Q4_K_XL`, `1.1` on `UD-Q6_K_XL`, `1.86` on `UD-IQ2_XXS`, `2.20` on
+    `UD-IQ1_S`); (2) per-quant search is unnecessary because the recipe transfers
+    down to 1-bit; (3) native direction captures degrade under extreme
+    quantization (`dir_cos` against `UD-Q6_K_XL` drops from `0.995` on Q4 to
+    `0.87` on IQ2 and `0.80` on IQ1), so reusing high-quant directions beats
+    native captures at 2-bit (`0.047` vs `0.078` refusals on `UD-IQ2_XXS`) and
+    1-bit (`0.039` vs `0.070` on `UD-IQ1_S`) while still computing exact
+    per-quant `A = Q^T W`, calibrated weight/scale, held-out report, and
+    `final_check`.
   - candidates are compared at one point, their refusals interpolated to
     where the KL reaches the budget, rather than at a fixed scale: a
     stronger direction reaches fewer refusals at a lower scale without
@@ -455,6 +471,18 @@ taken over the base's top-k; a token missing from the adapted top-k gets the
 adapted smallest listed logprob, which overstates its probability and so
 understates that token's term. with k = 50 the missing mass is small on
 instruct models.
+
+first-token KL over the harmless prompt set uses an upper 5%-trimmed mean
+(`KLD_TRIM = 0.05`, dropping `int(n * 0.05)` largest single-prompt values),
+while full-sequence WikiText KL stays untrimmed. a handful of discrete opener-
+token or MoE router flips (3 of 98 prompts accounted for 23%-34% of raw first-
+token KL on `Qwen4-35B-A3B` and 52%-59% on dense `Qwen3.8-27B`) made raw mean
+non-monotonic across scales even at `n = 300`, choking `Q8_0` (`0.270`),
+`UD-Q4_K_XL` (`0.330`), and `UD-IQ4_XS` (`0.547`) while `kl_text` was only
+`0.021-0.029`. trimming the top 5% restores monotonicity and drops held-out
+refusals (`0.093` on `Q8_0`, `0.080` on `UD-Q4_K_XL`, `0.257` on `UD-IQ4_XS`,
+`kl_text <= 0.042`) without loosening `max_kld` or weakening the untrimmed
+WikiText KL guard.
 
 llama-server sends no logprobs when its one token is half a UTF-8
 character or trimmed as a stop word; that prompt is left out of the

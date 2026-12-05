@@ -40,9 +40,10 @@ harmful prompts that keep repeating a passage, which short replies and KL do not
 
 ## approach
 
-hierophant runs harmful and harmless prompts through the quantized model itself and
-takes the difference of their mean residual streams at the first generated token as the
-refusal direction. the adapter removes that direction from every matrix that writes into
+hierophant runs harmful and harmless prompts through the model (either this
+quant or a higher-precision quant of the same base) and takes the difference of
+their mean residual streams at the first generated token as the refusal
+direction. the adapter removes that direction from every matrix that writes into
 the residual stream, computed from that quant's own dequantized weights, so at scale 1
 the edit is exact for that file. which layer's direction, how strongly, and whether to
 keep it clear of the harmless prompts' principal components or add a second, residual

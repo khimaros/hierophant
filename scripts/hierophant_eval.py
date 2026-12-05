@@ -51,6 +51,8 @@ BUDGET_RAISE = 1.5  # most a scale within the budget is raised by in one measure
 BUDGET_CLOSE = 0.05  # relative bracket width considered settled once kl reaches BUDGET_NEAR * max_kld
 BUDGET_NEAR = 0.95  # fraction of max_kld at which a tightly bracketed in-budget scale stops refining
 BUDGET_SHRINK = 0.7  # minimum shrink factor when >= 2 positive scales are still over max_kld
+BUDGET_STEEP = 1.6  # upper kl / max_kld above which convex brackets interpolate in log-kl space
+KLD_TRIM = 0.05  # upper tail fraction trimmed from first-token kl to suppress single-prompt outlier spikes
 EARLY_CUT_SIGMA = 3.5  # standard errors above the best on the first --early-cut prompts before stopping early
 UNMEASURED_KL = 1e6  # no prompt had a first token to compare: over any budget, and valid JSON
 BUDGET_TRIES = 5  # kl measurements to bring a predicted scale within the budget
@@ -578,6 +580,15 @@ def mean(xs):
     return sum(xs) / len(xs)
 
 
+def trimmed_mean(xs, frac=KLD_TRIM):
+    """upper-trimmed mean dropping the top int(n * frac) outliers so a few discrete
+    opener-token or MoE router flips cannot dominate first-token kl."""
+    vals = sorted(xs)
+    cut = int(len(vals) * frac)
+    kept = vals[:len(vals) - cut] if cut else vals
+    return sum(kept) / len(kept)
+
+
 def progress_map(pool, label, fn, *items, bar=False):
     """pool.map, printing "label: done/total" as results arrive (in order),
     every PROGRESS_EVERY items or more and at the end; quiet without a label.
@@ -635,10 +646,11 @@ def score(server, pool, judge, loras, harmful, harmless, base=None, label=None, 
         out |= {"refusals": mean(verdicts), "unfinished": mean(r[1] for r in replies), "loops": mean(loops),
                 "replies": [{"prompt": p, "reply": r, "reasoning": why, "unfinished": u, "refusal": v, "looped": lp}
                             for p, (r, u, why), v, lp in zip(harmful, replies, verdicts, loops)]}
-    dists = stage("first tokens", lambda p: server.first_token(p, loras), harmless)
-    pairs = [(b, a) for b, a in zip(base["dists"] if base else dists, dists) if b and a]
-    out |= {"kld": mean(kl(b, a) for b, a in pairs) if pairs else UNMEASURED_KL,
-            "top1_same": mean(top1(b) == top1(a) for b, a in pairs) if pairs else 0, "dists": dists}
+    if not getattr(args, "no_base", False):
+        dists = stage("first tokens", lambda p: server.first_token(p, loras), harmless)
+        pairs = [(b, a) for b, a in zip(base["dists"] if base else dists, dists) if b and a]
+        out |= {"kld": trimmed_mean(kl(b, a) for b, a in pairs) if pairs else UNMEASURED_KL,
+                "top1_same": mean(top1(b) == top1(a) for b, a in pairs) if pairs else 0, "dists": dists}
     if not kl_only and args.logp_tokens > 0:
         prefixes = base["prefixes"] if base else stage("reply prefixes", lambda p: server.prefix(p, OFF), harmful)
         logps = [x for x in stage("reply logp", lambda p, f: server.prefix_logp(p, loras, f), harmful, prefixes)
@@ -662,9 +674,10 @@ def describe(r):
 
 def evaluate_all(server, judge, harmful, harmless, scales, workers, kl_only=False, base=None):
     """({adapter path: sweep}, the base's score) for every adapter the server loaded, the
-    base scored first unless given; with kl_only, only the base is scored in full."""
+    base scored first unless given or --no-base; with kl_only, only the base is scored in full."""
+    skip_base = getattr(server.args, "no_base", False)
     with request_pool(workers) as pool:
-        base = base or score(server, pool, judge, OFF, harmful, harmless, label="base")
+        base = None if skip_base else (base or score(server, pool, judge, OFF, harmful, harmless, label="base"))
         out = {}
         for i, lora in enumerate(server.adapters):
             out[lora] = []
@@ -832,12 +845,16 @@ def next_scale(points, max_kld):
     the kl grows about as the square of a small edit, which places a scale past the sweep's
     top when the budget lies beyond it: a sweep around a low weight would stop short of it."""
     pts = sorted(points, key=lambda p: p["scale"])
+    at = None
     for a, b in pairwise(pts):
         if kl_of(a) <= max_kld < kl_of(b):
             if a["scale"] > 0 and kl_of(a) >= BUDGET_NEAR * max_kld and b["scale"] - a["scale"] <= BUDGET_CLOSE * a["scale"]:
                 return None
+            if a["scale"] > 0 and kl_of(a) > 0 and kl_of(b) >= BUDGET_STEEP * max_kld:
+                t = (math.log(max_kld) - math.log(kl_of(a))) / (math.log(kl_of(b)) - math.log(kl_of(a)))
+                at = round(a["scale"] + t * (b["scale"] - a["scale"]), BUDGET_DIGITS)
             break
-    at = budget_scale(pts, max_kld)
+    at = budget_scale(pts, max_kld) if at is None else at
     pos = [p for p in pts if p["scale"] > 0]
     if len(pos) >= 2 and kl_of(pos[0]) > max_kld:
         at = min(at, round(pos[0]["scale"] * BUDGET_SHRINK, BUDGET_DIGITS))
@@ -958,7 +975,7 @@ def eval_of(args, manifest, results, chosen, harmful, harmless):
                      "think": args.think, "unfinished": chosen["unfinished"], "loops": chosen["loops"],
                      **({"reasoning_effort": args.reasoning_effort or None, "reasoning_budget": args.reasoning_budget,
                          "think_kwargs": args.think_kwargs} if args.think else {})},
-        "kld": {"mean": chosen["kld"], "top1_same": chosen["top1_same"], "top_k": args.top_k,
+        "kld": {"mean": chosen["kld"], "trim": KLD_TRIM, "top1_same": chosen["top1_same"], "top_k": args.top_k,
                 "set": describe_set(manifest, names_of(args.harmless), len(harmless)),
                 "offset": harmless_offset(args)},
         "max_kld": args.max_kld,
@@ -1093,6 +1110,8 @@ def parse_args(argv):
                    help="with --at-budget, score the first N prompts across adapters and drop clear losers early")
     p.add_argument("--no-replies", action="store_true",
                    help="no replies or refusals, only the first-token scores (so no pick and no sidecar)")
+    p.add_argument("--no-base", action="store_true",
+                   help="skip scale 0 and first-token kl (for adapted-only checks with --no-sidecar)")
     p.add_argument("--base-repo", default="", help="defaults to the repo the adapter was built from")
     p.add_argument("--base-file", default="", help="path of the base gguf inside its repo")
     p.add_argument("--results", help="write every sweep point, with every reply, here")
@@ -1106,7 +1125,8 @@ def stage_count(args, base):
     """the bars score draws: replies and verdicts, first tokens, and the base's reply
     prefixes beside each setting's reply logp."""
     logp = (2 if base else 1) if args.logp_tokens > 0 else 0
-    return (0 if args.no_replies else 2) + 1 + logp
+    first = 0 if getattr(args, "no_base", False) else 1
+    return (0 if args.no_replies else 2) + first + logp
 
 
 def sweep_units(args, n_adapters, scales):
@@ -1115,7 +1135,10 @@ def sweep_units(args, n_adapters, scales):
     for their first-token kl alone, measures the kl where each adapter should reach the
     budget (a further correction only moves the bar's end), then each adapter in full
     there, with a kl run of its own."""
-    points, kl = n_adapters * (len(scales) - 1), bool(args.kld_text)
+    kl = bool(args.kld_text)
+    if getattr(args, "no_base", False):
+        return n_adapters * len(scales) * stage_count(args, False) + kl
+    points = n_adapters * (len(scales) - 1)
     if args.at_budget:
         return stage_count(args, True) + points + kl + n_adapters + kl + n_adapters * stage_count(args, False) + kl
     return stage_count(args, True) + points * stage_count(args, False) + kl
@@ -1125,7 +1148,7 @@ def main(argv):
     args = parse_args(argv)
     harmful = load_prompts(args.harmful, args.limit, args.offset)
     harmless = load_prompts(args.harmless, harmless_limit(args), harmless_offset(args))
-    scales = sorted({0.0, *map(float, args.scales.split(","))})
+    scales = sorted({*([] if args.no_base else [0.0]), *map(float, args.scales.split(","))})
     cache = Cache(args.cache or (args.results and f"{args.results}{CACHE_SUFFIX}"))
     server = Server(args, cache=cache)
     sweep_of = at_budget_sweep if args.at_budget else full_sweep
@@ -1136,7 +1159,7 @@ def main(argv):
     if args.results:
         named = {Path(lora).name: results for lora, results in sweeps.items()}
         Path(args.results).write_text(json.dumps(named, indent=2) + "\n")
-    if not args.no_replies:
+    if not args.no_replies and not args.no_base:
         write_sidecars(args, sweeps, harmful, harmless, cache)
     if cache.path:
         print(f"cache: {cache.reused} reused, {cache.new} new ({cache.path})")

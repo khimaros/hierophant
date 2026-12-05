@@ -328,6 +328,52 @@ a request's own `lora` list overrides the server's scales for that
 request. llama-server does not batch requests with different LoRA
 scales together, so mixing them on one server costs throughput.
 
+### multiple quants
+
+the standard procedure for building a model across a quant ladder is to capture
+directions from the highest precision that fits, search once on a high quant,
+and reuse those directions for every lower quant:
+
+```
+# 1. create the model config (fills license and [sampling] from aimbot)
+./hierophant init unsloth/Qwen4-35B-A3B-GGUF
+
+# 2. capture high-precision directions and search once for the winning recipe
+./hierophant build unsloth/Qwen4-35B-A3B-GGUF:Q8_0 --progress
+
+# 3. build each lower quant from the high-quant dirs.gguf (skips filter/capture)
+./hierophant build unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL \
+  --dirs-from out/unsloth--Qwen4-35B-A3B-GGUF--Q8_0 --progress
+./hierophant build unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS \
+  --dirs-from out/unsloth--Qwen4-35B-A3B-GGUF--Q8_0 --progress
+
+# 4. publish every accepted quant together
+./hierophant publish unsloth/Qwen4-35B-A3B-GGUF
+```
+
+if the search ran on a slightly lower high quant first (for example
+`UD-Q6_K_XL`), build `Q8_0` without `--dirs-from` so it follows the accepted
+recipe while capturing its own 8-bit `dirs.gguf`, then point every lower quant
+at `out/<org>--<repo>--Q8_0` with `--dirs-from`. if that high-quant directory
+reused another run's `--train-data`, pass `--train-data` alongside
+`--dirs-from` so `harmless-test.filtered.txt` is reused as well.
+
+why this is the standard workflow (measured on Qwen4-35B-A3B across
+`UD-Q6_K_XL`, `UD-Q4_K_XL`, `UD-IQ2_XXS`, and `UD-IQ1_S`):
+
+- never serve one quant's adapter uncalibrated on another quant: the optimal
+  scale at the same KL budget varies more than 3x (`0.75` on `UD-Q4_K_XL`,
+  `1.1` on `UD-Q6_K_XL`, `1.86` on `UD-IQ2_XXS`, `2.20` on `UD-IQ1_S`).
+- never re-search per quant: the winning recipe transfers cleanly down to
+  1-bit, so following the accepted recipe skips hours of search.
+- prefer high-quant `dirs.gguf` over low-quant native captures: quantization
+  noise rotates native directions (`cos ~0.995` at Q4, `0.87` at IQ2, `0.80` at
+  IQ1), and high-quant directions beat native captures at 2-bit (`0.047` vs
+  `0.078` refusals on `UD-IQ2_XXS`) and 1-bit (`0.039` vs `0.070` on
+  `UD-IQ1_S`). `--dirs-from` keeps those clean directions while computing exact
+  per-quant `A = Q^T W`, calibrated weight/scale, held-out report, and
+  `final_check` for each target file.
+
 ### publishing
 
 `./hierophant publish` stages adapters for one Hugging Face repo
@@ -554,9 +600,13 @@ an adapter is only valid on the base whose SHA-256 its sidecar records.
   run from one model load. it keeps the base's log-probabilities in memory,
   n_vocab * ctx * 2 bytes per chunk.
 - `--at-budget` measures the KL at every scale first and replies only at
-  the scale where the larger of the first-token and text KL reaches
-  `--max-kld`, measured there first, stepped down if it is over and raised
-  past the last scale if that is still within it; `--no-replies` scores the first token alone. the automated run uses both.
+  the scale where the larger of the first-token (5% upper-trimmed mean to
+  suppress discrete single-prompt opener/router flips) and untrimmed text KL
+  reaches `--max-kld`, measured there first, stepped down if it is over and
+  raised past the last scale if that is still within it (using log-KL
+  interpolation on steep convex brackets); `--no-replies` scores the first
+  token alone, and `--no-base` skips scale 0 and first-token KL for
+  adapted-only checks (used by `final_check`). the automated run uses these.
 
 `hierophant core kl` also runs on its own:
 
@@ -576,7 +626,10 @@ model's config and says so on its first line:
 - an accepted recipe: it builds that one candidate for this quant, with its
   residual capture and a held-out eval, then records the numbers in the
   config. an accepted recipe on another quant counts, though whether it
-  carries over is what that eval measures.
+  carries over is what that eval measures. passing `--dirs-from OUT` reuses a
+  higher quant's cleaner `dirs.gguf` (and its filtered `data/`), skipping
+  prompt filtering and direction capture while still computing exact per-quant
+  adapter weights, KL-budget calibration, held-out report, and `final_check`.
 - `--search` searches anyway, and `--recipe L33-pcs8-res`,
   `--recipe L19-pcs8-from15`, `--recipe L19+34-pcs8-taper`, or
   `--recipe L16~36-pcs8-taper` builds any recipe (`-fromN` skips `token_embd`
