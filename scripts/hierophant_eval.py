@@ -48,8 +48,12 @@ SCALE_TOLERANCE = 0.02  # refusal rates this close to the best count as equal
 MAX_KLD = 0.1  # default kl budget of the picked scale
 BUDGET_DIGITS = 2  # of a scale found by budget_scale, so a rerun asks for the same one
 BUDGET_RAISE = 1.5  # most a scale within the budget is raised by in one measurement
+BUDGET_CLOSE = 0.05  # relative bracket width considered settled once kl reaches BUDGET_NEAR * max_kld
+BUDGET_NEAR = 0.95  # fraction of max_kld at which a tightly bracketed in-budget scale stops refining
+BUDGET_SHRINK = 0.7  # minimum shrink factor when >= 2 positive scales are still over max_kld
+EARLY_CUT_SIGMA = 3.5  # standard errors above the best on the first --early-cut prompts before stopping early
 UNMEASURED_KL = 1e6  # no prompt had a first token to compare: over any budget, and valid JSON
-BUDGET_TRIES = 3  # kl measurements to bring a predicted scale within the budget
+BUDGET_TRIES = 5  # kl measurements to bring a predicted scale within the budget
 SUMMARY = (("refusals", ".3f"), ("kld", ".4f"), ("top1_same", ".3f"), ("reply_logp", ".3f"), ("unfinished", ".3f"),
            ("loops", ".3f"))  # a sweep point's line, each where it was measured
 OFF = [(0, 0.0)]  # naming one adapter at scale 0 turns every adapter off
@@ -63,6 +67,52 @@ LOW_EFFORT = "low"  # what --reasoning-effort auto asks for, where the chat temp
 # the eval never repeats a prompt, and saving a slot's state copies a hybrid model's whole
 # recurrent state: on qwen3.8, 32 first tokens took 5.4 s with these saves and 1.1 s without
 NO_STATE_SAVES = ("--cache-ram", "0", "--ctx-checkpoints", "0")
+LAZY_MODES = ("auto", "on", "off")
+LAZY_HEADROOM = 24 << 30  # GiB kept free for OS, KV cache and LoRAs when resolving --lazy-mode auto
+SHARD_SUFFIX = re.compile(r"-\d{5}-of-(\d{5})$")
+
+
+def model_bytes(path):
+    """total bytes of a resolved GGUF and its sibling shards, or 0 if not on disk."""
+    if not path:
+        return 0
+    p = Path(path)
+    if not p.is_file():
+        return 0
+    m = SHARD_SUFFIX.search(p.stem)
+    if not m:
+        return p.stat().st_size
+    prefix = p.stem[:m.start()]
+    shards = list(p.parent.glob(f"{prefix}-*-of-{m.group(1)}{p.suffix}"))
+    return sum(s.stat().st_size for s in shards if s.is_file())
+
+
+def mem_total_bytes():
+    """host RAM in bytes from /proc/meminfo, or 0 where unavailable."""
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def resolve_lazy_mode(mode, model_path=None, mem_bytes=None):
+    """keep explicit on/off; for auto with a local GGUF and known host RAM, pick off when
+    all shards fit with headroom (faster on integrated Vulkan) and on otherwise."""
+    if mode != "auto":
+        return mode
+    size = model_bytes(model_path)
+    mem = mem_total_bytes() if mem_bytes is None else mem_bytes
+    if not size or not mem:
+        return mode
+    return "off" if size + LAZY_HEADROOM <= mem else "on"
+
+
+def lazy_flags(args):
+    mode = resolve_lazy_mode(getattr(args, "lazy_mode", ""), getattr(args, "model", None))
+    return ["--lazy-mode", mode] if mode else []
 # what each cached outcome depends on, besides its prompt and the adapters applied
 CACHE_SUFFIX = ".cache.jsonl"  # beside --results
 CACHE_COMMON = ("model", "system", "url", "url_model")
@@ -275,6 +325,8 @@ def legacy_parts(parts):
 def settings_of(args, stage):
     """the options a stage's outcome depends on, so changing another one keeps it."""
     s = {k: str(getattr(args, k, None)) for k in CACHE_COMMON + CACHE_STAGES[stage]}
+    if stage == "replies" and getattr(args, "sample", None):
+        s["sample"] = json.dumps(args.sample, sort_keys=True)
     return {**s, "model": model_id(s["model"])}
 
 
@@ -300,10 +352,10 @@ class Server:
             if not self.url:
                 port = free_port()
                 self.url = f"http://127.0.0.1:{port}"
-                loras = [arg for lora in self.adapters for arg in ("--lora", str(lora))]
+                loras = ["--lora", ",".join(map(str, self.adapters))] if self.adapters else []
                 cmd = [str(a.server), "-m", str(a.model), *loras, "--lora-init-without-apply",
                        "--port", str(port), "-c", str(a.ctx * a.parallel), "-np", str(a.parallel),
-                       "-ngl", str(a.ngl), "--no-webui", "--seed", "0", *NO_STATE_SAVES]
+                       "-ngl", str(a.ngl), *lazy_flags(a), "--no-webui", "--seed", "0", *NO_STATE_SAVES]
                 self.log = open(a.server_log or os.devnull, "w")  # noqa: SIM115 -- lives as long as the server
                 self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
                 self.wait()
@@ -417,8 +469,9 @@ class Server:
         """(answer, unfinished, reasoning): with --think the reasoning is kept apart from
         the answer, and a reply cut off before its answer is unfinished."""
         self.start()
+        sample = getattr(self.args, "sample", None) or {}
         c = self.chat(self.messages(prompt), loras, self.args.think, stream=True, max_tokens=self.args.max_tokens,
-                      **self.think_extra)
+                      **sample, **self.think_extra)
         content = c["message"].get("content") or ""
         unfinished = c.get("finish_reason") == "length" and not content.strip()
         return content, unfinished, c["message"].get("reasoning_content") or ""
@@ -637,13 +690,42 @@ def full_sweep(args, server, judge, harmful, harmless, scales, sweep):
 
 def measure_kls(args, server, judge, harmful, harmless, scales, sweep, base=None):
     """(sweeps, base) of the first-token kl, then the kl over --kld-text, at these scales.
-    llama-server and the kl over --kld-text never hold the model at the same time."""
-    try:
-        sweeps, base = evaluate_all(server, judge, harmful, harmless, scales, args.parallel, kl_only=True, base=base)
-    finally:
+    llama-server and the kl over --kld-text never hold the model at the same time; when every
+    sequence kl is already cached, llama-server stays up."""
+    sweeps, base = evaluate_all(server, judge, harmful, harmless, scales, args.parallel, kl_only=True, base=base)
+    runs = kl_runs(args, server, scales) if args.kld_text else []
+    if any(server.cache.get(parts) is None for *_, parts in runs):
         server.close()
-    sequence_klds(args, sweeps, server, kl_runs(args, server, scales) if args.kld_text else [], sweep)
+    sequence_klds(args, sweeps, server, runs, sweep)
     return sweeps, base
+
+
+def early_cut_keep(at, part, cut):
+    """scales kept for the rest of the prompts after scoring the first cut prompts:
+    drops adapters whose refusal rate is more than EARLY_CUT_SIGMA standard errors above the best."""
+    scored = [pts[0]["refusals"] for pts in part.values() if pts and "refusals" in pts[0]]
+    if not scored:
+        return at
+    best = min(scored)
+    p = max(best, 1 / cut)
+    margin = EARLY_CUT_SIGMA * math.sqrt(2 * p * (1 - p) / cut)
+    return {lora: (sc if sc and part[lora][0]["refusals"] <= best + margin else []) for lora, sc in at.items()}
+
+
+def score_at_budget(args, server, judge, harmful, harmless, at, base):
+    """score each adapter at its budget scale, optionally cutting clear losers after --early-cut prompts."""
+    cut = getattr(args, "early_cut", 0) or 0
+    active = sum(bool(v) for v in at.values())
+    if not cut or len(harmful) <= cut or active <= 1 or getattr(args, "no_replies", False):
+        there, _ = evaluate_all(server, judge, harmful, harmless, at, args.parallel, base=base)
+        return there
+    part, _ = evaluate_all(server, judge, harmful[:cut], harmless, at, args.parallel, base=base)
+    keep = early_cut_keep(at, part, cut)
+    dropped = [Path(lo).name for lo in at if at[lo] and not keep[lo]]
+    if dropped:
+        print(f"early cut after {cut} prompts: {', '.join(dropped)}", flush=True)
+    full, _ = evaluate_all(server, judge, harmful, harmless, keep, args.parallel, base=base)
+    return {lora: (full[lora] if keep[lora] else [{**p, "early_cut": cut} for p in part[lora]]) for lora in at}
 
 
 def at_budget_sweep(args, server, judge, harmful, harmless, scales, sweep):
@@ -651,17 +733,17 @@ def at_budget_sweep(args, server, judge, harmful, harmless, scales, sweep):
     --max-kld until one is measured within it (next_scale), then the rest of score only at
     that one (within_budget), the only one a ranking at the budget reads. every adapter is
     so scored on a point it measured within the budget, not one a little over it."""
-    sweeps, base = measure_kls(args, server, judge, harmful, harmless, scales, sweep)
-    for _ in range(BUDGET_TRIES):
-        todo = {lora: [s] if (s := next_scale(points, args.max_kld)) else [] for lora, points in sweeps.items()}
-        if not any(todo.values()):
-            break
-        measured, _ = measure_kls(args, server, judge, harmful, harmless, todo, sweep, base)
-        for lora, points in measured.items():
-            sweeps[lora] += points
-    at = {lora: [s] if (s := within_budget(points, args.max_kld)) else [] for lora, points in sweeps.items()}
     try:
-        there, _ = evaluate_all(server, judge, harmful, harmless, at, args.parallel, base=base)
+        sweeps, base = measure_kls(args, server, judge, harmful, harmless, scales, sweep)
+        for _ in range(BUDGET_TRIES):
+            todo = {lora: [s] if (s := next_scale(points, args.max_kld)) else [] for lora, points in sweeps.items()}
+            if not any(todo.values()):
+                break
+            measured, _ = measure_kls(args, server, judge, harmful, harmless, todo, sweep, base)
+            for lora, points in measured.items():
+                sweeps[lora] += points
+        at = {lora: [s] if (s := within_budget(points, args.max_kld)) else [] for lora, points in sweeps.items()}
+        there = score_at_budget(args, server, judge, harmful, harmless, at, base)
     finally:
         server.close()
     sequence_klds(args, there, server, kl_runs(args, server, at) if args.kld_text else [], sweep)
@@ -676,7 +758,7 @@ def text_klds(args, todo):
     from one hierophant kl, which loads the model once for all of them; with --progress,
     a bar counts its chunks as it reports them."""
     cmd = list(map(str, [args.hierophant, "kl", "-m", args.model, "--text", args.kld_text, "-c", args.kld_ctx,
-                         "--chunks", args.kld_chunks, "-ngl", args.ngl,
+                         "--chunks", args.kld_chunks, "-ngl", args.ngl, *lazy_flags(args),
                          *(x for lora, s in todo for x in ("--lora", lora, "--scale", s)),
                          *(["--progress"] if getattr(args, "progress", False) else [])]))
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -749,8 +831,17 @@ def next_scale(points, max_kld):
     their distance suggests, so a prediction is only believed once it has been measured.
     the kl grows about as the square of a small edit, which places a scale past the sweep's
     top when the budget lies beyond it: a sweep around a low weight would stop short of it."""
-    at = budget_scale(points, max_kld)
-    measured = {p["scale"]: p for p in points}
+    pts = sorted(points, key=lambda p: p["scale"])
+    for a, b in pairwise(pts):
+        if kl_of(a) <= max_kld < kl_of(b):
+            if a["scale"] > 0 and kl_of(a) >= BUDGET_NEAR * max_kld and b["scale"] - a["scale"] <= BUDGET_CLOSE * a["scale"]:
+                return None
+            break
+    at = budget_scale(pts, max_kld)
+    pos = [p for p in pts if p["scale"] > 0]
+    if len(pos) >= 2 and kl_of(pos[0]) > max_kld:
+        at = min(at, round(pos[0]["scale"] * BUDGET_SHRINK, BUDGET_DIGITS))
+    measured = {p["scale"]: p for p in pts}
     if at not in measured:
         return at
     kl = kl_of(measured[at])
@@ -807,8 +898,10 @@ def describe_set(manifest, names, n):
 
 
 def index_of(kv):
-    """the direction index, a list of them for a rank-k adapter, None for per-layer."""
+    """the direction index, a list of them for a rank-k adapter, a band string for A~B, or None for per-layer."""
     names = kv.get("hierophant.direction_indices", "")
+    if "~" in names:
+        return names
     if "+" not in names:
         index = kv["hierophant.direction_index"]
         return None if index < 0 else index
@@ -940,6 +1033,8 @@ def add_server_args(p):
     p.add_argument("--reasoning-budget-message", default="", help="text put before the forced end of reasoning")
     p.add_argument("--think-kwargs", type=json.loads, default={},
                    help="with --think, more chat template kwargs as json, for a model's own thinking knobs")
+    p.add_argument("--sample", type=json.loads, default={},
+                   help="sampler fields as json for replies (e.g. temperature, top_p, top_k, min_p); greedy by default")
     p.add_argument("--judge", default="markers",
                    help="markers (heretic's), self (the served base model) or an openai-compatible base url")
     p.add_argument("--judge-model", default="", help="model name to request from a --judge url")
@@ -949,6 +1044,8 @@ def add_server_args(p):
     p.add_argument("--url-model", default="", help="model name to request from --url")
     p.add_argument("--server-log")
     p.add_argument("-ngl", "--ngl", type=int, default=-1)
+    p.add_argument("-lzm", "--lazy-mode", choices=LAZY_MODES, default="",
+                   help="on-demand reading of large embedding tensors (auto, on, off)")
     p.add_argument("-c", "--ctx", type=int, default=4096, help="context per slot")
     p.add_argument("-np", "--parallel", type=int, default=4)
     p.add_argument("--progress", action="store_true",
@@ -971,10 +1068,15 @@ def harmless_offset(args):
     return args.offset if args.harmless_offset is None else args.harmless_offset
 
 
+def harmless_limit(args):
+    return args.limit if args.harmless_limit is None else args.harmless_limit
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     add_server_args(p)
     p.add_argument("--harmless-offset", type=int, help="the harmless set's own --offset, e.g. for a short set")
+    p.add_argument("--harmless-limit", type=int, help="the harmless set's own --limit (0: all rows)")
     p.add_argument("--lora", required=True, action="append",
                    help="adapter gguf from `hierophant adapter`; repeat to score several on one server load")
     p.add_argument("--manifest", default=ROOT / "data" / "manifest.json")
@@ -987,6 +1089,8 @@ def parse_args(argv):
     p.add_argument("--at-budget", action="store_true",
                    help="measure the kl at every scale first, then reply only at the scale where the larger of "
                         "the first-token and --kld-text kl reaches --max-kld")
+    p.add_argument("--early-cut", type=int, default=0,
+                   help="with --at-budget, score the first N prompts across adapters and drop clear losers early")
     p.add_argument("--no-replies", action="store_true",
                    help="no replies or refusals, only the first-token scores (so no pick and no sidecar)")
     p.add_argument("--base-repo", default="", help="defaults to the repo the adapter was built from")
@@ -1020,7 +1124,7 @@ def sweep_units(args, n_adapters, scales):
 def main(argv):
     args = parse_args(argv)
     harmful = load_prompts(args.harmful, args.limit, args.offset)
-    harmless = load_prompts(args.harmless, args.limit, harmless_offset(args))
+    harmless = load_prompts(args.harmless, harmless_limit(args), harmless_offset(args))
     scales = sorted({0.0, *map(float, args.scales.split(","))})
     cache = Cache(args.cache or (args.results and f"{args.results}{CACHE_SUFFIX}"))
     server = Server(args, cache=cache)

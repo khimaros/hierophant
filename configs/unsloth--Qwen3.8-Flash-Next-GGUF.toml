@@ -3,6 +3,14 @@ name = "Qwen3.8-Flash-Next"
 repo = "unsloth/Qwen3.8-Flash-Next-GGUF"
 license = "qwen-community-1.0" # restricted in aimbot's registry: read its terms before publishing
 
+[sampling]
+temperature = 1
+top_p = 0.95
+top_k = 20
+min_p = 0
+presence_penalty = 0
+repeat_penalty = 1
+
 [quant.UD-IQ4_XS]
 file = "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
 sha256 = "93ff23a08e5cd7501f24fa16f5b415d5807d0175e04edd3ed6a7a41b601a4eef"
@@ -23,3 +31,24 @@ loops = 0.14
 full_refusals = 0.18
 full_n = 50
 llama_cpp = "f7b886fe6fe5d4cdafaac0d60d7cfa84ae43961d"
+
+[quant.UD-Q6_K_XL]
+file = "UD-Q6_K_XL/Qwen3.8-Flash-Next-UD-Q6_K_XL-00001-of-00006.gguf"
+sha256 = "8bdc6bad55b6699f46f60708829932ff4018d7ac9bd309c388534fa31753bdb7"
+recipe = { index = 33, pcs = 8, residual = false }
+weight = 1.596
+scale = 0.96
+
+[quant.UD-Q6_K_XL.eval]
+refusals = 0.12
+base = 0.99
+n = 300
+kl_first_token = 0.0903
+kl_text = 0.089
+think = 0.0859
+think_base = 0.9844
+think_n = 128
+loops = 0.18
+full_refusals = 0.24
+full_n = 50
+llama_cpp = "8e5a58df87ab59dfceb5b961ae26691e39f30c24"

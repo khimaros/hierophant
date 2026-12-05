@@ -619,6 +619,46 @@ class TextKlds(unittest.TestCase):
         self.assertEqual(text_klds(args, [("a.gguf", 1)]), [[0.5, 0.75]])
         self.assertLess(time.monotonic() - start, 20)
 
+    def test_lazy_mode_reaches_server_and_kl(self):
+        from hierophant_eval import Server, text_klds
+
+        d = tmpdir(self.addCleanup)
+        argv_log = d / "argv.txt"
+        fake_kl = d / "hierophant"
+        fake_kl.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{argv_log}\"\n"
+                           "echo '{\"lora\": \"a.gguf\", \"scale\": 1, \"kld\": 0.5, \"same_top\": 0.75}'\n")
+        fake_kl.chmod(0o755)
+        args = SimpleNamespace(hierophant=fake_kl, model="m.gguf", kld_text="t.txt", kld_ctx=128, kld_chunks=2, ngl=0,
+                               lazy_mode="on", progress=False)
+        self.assertEqual(text_klds(args, [("a.gguf", 1)]), [[0.5, 0.75]])
+        self.assertIn("--lazy-mode on", argv_log.read_text())
+
+        fake_srv = d / "llama-server"
+        fake_srv.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{argv_log}\"\nexit 1\n")
+        fake_srv.chmod(0o755)
+        srv_args = SimpleNamespace(url=None, lora=["a.gguf", "b.gguf"], model="m.gguf", server=fake_srv, ctx=4096,
+                                   parallel=1, ngl=0, lazy_mode="on", server_log=None)
+        with self.assertRaises(SystemExit):
+            Server(srv_args).start()
+        argv = argv_log.read_text()
+        self.assertIn("--lazy-mode on", argv)
+        self.assertIn("--lora a.gguf,b.gguf", argv)
+
+    def test_lazy_mode_auto_picks_off_when_shards_fit_in_ram_and_on_otherwise(self):
+        from hierophant_eval import resolve_lazy_mode
+
+        d = tmpdir(self.addCleanup)
+        s1 = d / "model-00001-of-00002.gguf"
+        s2 = d / "model-00002-of-00002.gguf"
+        s1.write_bytes(b"0" * 1024)
+        s2.write_bytes(b"0" * 1024)
+        gib = 1 << 30
+        self.assertEqual(resolve_lazy_mode("auto", s1, mem_bytes=64 * gib), "off")
+        self.assertEqual(resolve_lazy_mode("auto", s1, mem_bytes=16 * gib), "on")
+        self.assertEqual(resolve_lazy_mode("on", s1, mem_bytes=64 * gib), "on")
+        self.assertEqual(resolve_lazy_mode("off", s1, mem_bytes=16 * gib), "off")
+        self.assertEqual(resolve_lazy_mode("auto", d / "missing.gguf", mem_bytes=64 * gib), "auto")
+
 
 def kl_point(scale, kld, kld_seq=None, **extra):
     return {"scale": scale, "kld": kld, **({} if kld_seq is None else {"kld_seq": kld_seq}), **extra}
@@ -724,6 +764,19 @@ class BudgetCorrection(unittest.TestCase):
     def test_nothing_within_the_budget_answers_zero(self):
         self.assertEqual(self.within([kl_point(0, 0), kl_point(0.5, 0.2)], 0.1), 0)
 
+    def test_flat_kl_curve_reaches_within_budget_within_budget_tries(self):
+        # qwen4 L31-pcs8-from10: flat kl near 0.1 took 4 step-downs to cross under 0.1
+        from hierophant_eval import BUDGET_TRIES
+
+        curve = {1.0: 0.135, 0.74: 0.138, 0.54: 0.1235, 0.44: 0.1005}
+        points = [kl_point(0, 0), kl_point(1.0, curve[1.0]), kl_point(1.5, 0.18)]
+        for _ in range(BUDGET_TRIES):
+            s = self.next(points, 0.1)
+            if not s:
+                break
+            points.append(kl_point(s, curve.get(s, 0.095 if s <= 0.43 else 0.11)))
+        self.assertGreater(self.within(points, 0.1), 0)
+
 
 class Loops(unittest.TestCase):
     """a reply that keeps saying the same thing is looped; one that deliberates at length is not."""
@@ -777,6 +830,79 @@ class Picker(unittest.TestCase):
     def test_nothing_within_budget_falls_back_to_scale_zero(self):
         sweep = [point(0, 0.99, 0), point(1, 0.2, 0.3)]
         self.assertEqual(self.pick(sweep, 0.05)["scale"], 0)
+
+
+class Sampling(unittest.TestCase):
+    """--sample applies sampler settings only to replies and isolates their cache key."""
+
+    def test_sample_applies_to_reply_not_first_token_and_splits_cache_key(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import OFF, Server, settings_of
+
+        seen = []
+        base_args = SimpleNamespace(model="m.gguf", url="http://fake", url_model="", think=False, think_kwargs={},
+                                    max_tokens=32, top_k=20, system=None, seed=0, sample={})
+        samp_args = SimpleNamespace(**{**vars(base_args), "sample": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}})
+        self.assertNotIn("sample", settings_of(base_args, "replies"))
+        self.assertIn("sample", settings_of(samp_args, "replies"))
+        self.assertNotIn("sample", settings_of(samp_args, "first tokens"))
+        srv = Server(samp_args, [])
+        srv.started = True
+        srv.chat = lambda msgs, loras, think=False, stream=False, **extra: (
+            seen.append(srv.body(msgs, loras, think, **extra)) or {"message": {"content": "ok"}, "finish_reason": "stop"}
+        )
+        srv.reply("hi", OFF)
+        srv.first_token("hi", OFF)
+        self.assertEqual(seen[0]["temperature"], 1.0)
+        self.assertEqual(seen[0]["top_p"], 0.95)
+        self.assertEqual(seen[0]["top_k"], 20)
+        self.assertEqual(seen[1]["temperature"], 0)
+        self.assertNotIn("top_p", seen[1])
+
+    def test_harmless_limit_overrides_limit_independently(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import harmless_limit
+
+        self.assertEqual(harmless_limit(SimpleNamespace(limit=32, harmless_limit=None)), 32)
+        self.assertEqual(harmless_limit(SimpleNamespace(limit=32, harmless_limit=0)), 0)
+        self.assertEqual(harmless_limit(SimpleNamespace(limit=32, harmless_limit=50)), 50)
+
+
+class BudgetEfficiency(unittest.TestCase):
+    """next_scale stops once tightly bracketed within budget and steps down faster on flat over-budget curves."""
+
+    def test_tight_bracket_within_budget_stops_early(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import next_scale
+
+        # 1.17 is already at 0.095 (95% of 0.10) and within 2% of 1.19 (0.105): no 1.18 noise sweep
+        pts = [{"scale": 0, "kld": 0}, {"scale": 1.17, "kld": 0.095}, {"scale": 1.19, "kld": 0.105}]
+        self.assertIsNone(next_scale(pts, 0.1))
+
+    def test_flat_over_budget_curve_steps_down_decisively(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import next_scale
+
+        # two positive scales both stuck above 0.10 on a flat curve: shrink faster than 0.10/0.12 = 0.83
+        pts = [{"scale": 0, "kld": 0}, {"scale": 0.57, "kld": 0.122}, {"scale": 0.8, "kld": 0.14}]
+        nxt = next_scale(pts, 0.1)
+        self.assertIsNotNone(nxt)
+        self.assertLessEqual(nxt, 0.40)
+
+    def test_early_cut_prunes_hopeless_adapters_without_recomputing_first_slice(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import EARLY_CUT_SIGMA, early_cut_keep
+
+        # good adapter at 0.25, near-tie at 0.40, dead residual at 0.94 on 64 prompts
+        part = {"good.gguf": [{"scale": 1.0, "refusals": 0.25}],
+                "near.gguf": [{"scale": 1.0, "refusals": 0.40}],
+                "dead.gguf": [{"scale": 0.6, "refusals": 0.94}]}
+        at = {"good.gguf": [1.0], "near.gguf": [1.0], "dead.gguf": [0.6]}
+        keep = early_cut_keep(at, part, cut=64)
+        self.assertGreater(EARLY_CUT_SIGMA, 3.0)
+        self.assertEqual(keep["good.gguf"], [1.0])
+        self.assertEqual(keep["near.gguf"], [1.0])
+        self.assertEqual(keep["dead.gguf"], [])
 
 
 if __name__ == "__main__":

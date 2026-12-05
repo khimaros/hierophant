@@ -16,8 +16,9 @@ commands:
            list the residual writers that would be ablated, and why an
            ablation of this arch may be inexact
   capture  MODEL --harmful FILE[,FILE] --harmless FILE[,FILE] -o DIRECTIONS
-           [-ngl N] [-c N] [-t N] [--limit N] [--system TEXT] [--think]
-           [--positions N] [--keep-rows] [--lora ADAPTER [--lora-scale S]]
+           [-ngl N] [--lazy-mode auto|on|off] [-c N] [-t N] [--limit N]
+           [--system TEXT] [--think] [--positions N] [--keep-rows]
+           [--lora ADAPTER [--lora-scale S]]
            mean residual after every block at the first generated position
            (or over the last N prompt tokens); --keep-rows also stores each
            harmless prompt's residuals, for --harmless-pcs
@@ -34,7 +35,7 @@ commands:
            there is one; --device picks one by ggml's name (CPU, CUDA0,
            Vulkan0, ...)
   kl       MODEL --text FILE --lora ADAPTER --scale S [--lora ADAPTER --scale S]...
-           [-c N] [--chunks N] [-ngl N] [-t N]
+           [-c N] [--chunks N] [-ngl N] [--lazy-mode auto|on|off] [-t N]
            llama-perplexity's kl divergence from the base over every position
            of the text, for each adapter at its scale, from one model load;
            one json line per run on stdout
@@ -45,7 +46,8 @@ commands:
 MODEL is either -m PATH or, as in llama-server, -hf REPO[:QUANT] [-hff FILE]
 [-hft TOKEN] [--offline]: QUANT defaults to Q4_K_M, a split model loads from
 shard 1, and missing files are downloaded into the huggingface cache unless
---offline is given. HF_TOKEN and LLAMA_ARG_OFFLINE work as in llama-server.
+--offline is given. HF_TOKEN, LLAMA_ARG_OFFLINE and LLAMA_ARG_LAZY_MODE work
+as in llama-server.
 
 prompt files hold one prompt per line, with \n for embedded newlines.
 )";

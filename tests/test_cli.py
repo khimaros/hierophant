@@ -33,7 +33,7 @@ class Help(unittest.TestCase):
 
 class Dispatch(unittest.TestCase):
     def test_each_command_reaches_its_tool(self):
-        for args, flag in ((("build", "--help"), "--first-pcs"), (("eval", "--help"), "--lora"),
+        for args, flag in ((("build", "--help"), "--lazy-mode"), (("eval", "--help"), "--lazy-mode"),
                            (("publish", "--help"), "--license"), (("data", "fetch", "--help"), "--more"),
                            (("data", "filter", "--help"), "--harmful"), (("data", "translate", "--help"), "sources")):
             p = cli(*args)

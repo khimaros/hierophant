@@ -194,11 +194,12 @@ next_eigenvector(const std::vector<double> & gram, int64_t n, const std::vector<
     return v;
 }
 
-// top k principal directions of n rows of width d, through the n x n gram
-// matrix of the centred rows (n is the prompt count, far below d); each
-// eigenvector v maps back to the direction X^T v.
-static std::vector<std::vector<float>> principal_components(const float * rows, int64_t n, int64_t d, int k) {
-    std::vector<double> x(n * d), mean(d, 0.0), gram(n * n, 0.0);
+// centred rows X (n x d) and their n x n gram matrix G = X X^T.
+static void
+centered_gram(const float * rows, int64_t n, int64_t d, std::vector<double> & x, std::vector<double> & gram) {
+    x.assign(n * d, 0.0);
+    gram.assign(n * n, 0.0);
+    std::vector<double> mean(d, 0.0);
     for (int64_t i = 0; i < n * d; i++) {
         mean[i % d] += rows[i] / n;
     }
@@ -206,12 +207,84 @@ static std::vector<std::vector<float>> principal_components(const float * rows, 
         x[i] = rows[i] - mean[i % d];
     }
     for (int64_t a = 0; a < n; a++) {
-        for (int64_t b = 0; b < n; b++) {
+        for (int64_t b = a; b < n; b++) {
+            double s = 0.0;
             for (int64_t j = 0; j < d; j++) {
-                gram[a * n + b] += x[a * d + j] * x[b * d + j];
+                s += x[a * d + j] * x[b * d + j];
             }
+            gram[a * n + b] = gram[b * n + a] = s;
         }
     }
+}
+
+// solve symmetric positive definite (A u = rhs) via Cholesky factorization.
+static std::vector<double> cholesky_solve(const std::vector<double> & a, const std::vector<double> & rhs, int64_t n) {
+    std::vector<double> L(n * n, 0.0);
+    for (int64_t i = 0; i < n; i++) {
+        for (int64_t j = 0; j <= i; j++) {
+            double s = a[i * n + j];
+            for (int64_t k = 0; k < j; k++) {
+                s -= L[i * n + k] * L[j * n + k];
+            }
+            L[i * n + j] = i == j ? std::sqrt(std::max(s, 1e-18)) : s / L[j * n + j];
+        }
+    }
+    std::vector<double> y(n, 0.0), u(n, 0.0);
+    for (int64_t i = 0; i < n; i++) {
+        double s = rhs[i];
+        for (int64_t k = 0; k < i; k++) {
+            s -= L[i * n + k] * y[k];
+        }
+        y[i] = s / L[i * n + i];
+    }
+    for (int64_t i = n - 1; i >= 0; i--) {
+        double s = y[i];
+        for (int64_t k = i + 1; k < n; k++) {
+            s -= L[k * n + i] * u[k];
+        }
+        u[i] = s / L[i * n + i];
+    }
+    return u;
+}
+
+// woodbury ridge whitening: (X^T X + reg I)^(-1) v proportional to v - X^T (X X^T + reg I)^(-1) X v,
+// with reg = ridge * trace(X X^T) / n (scale-invariant across models and layers).
+static void ridge_whiten(std::vector<float> & v, const float * rows, int64_t n, int64_t d, double ridge) {
+    std::vector<double> x, gram;
+    centered_gram(rows, n, d, x, gram);
+    double trace = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        trace += gram[i * n + i];
+    }
+    const double reg = ridge * (trace / (double) n);
+    if (reg <= 0.0) {
+        return;
+    }
+    for (int64_t i = 0; i < n; i++) {
+        gram[i * n + i] += reg;
+    }
+    std::vector<double> rhs(n, 0.0);
+    for (int64_t a = 0; a < n; a++) {
+        for (int64_t j = 0; j < d; j++) {
+            rhs[a] += x[a * d + j] * v[j];
+        }
+    }
+    const auto u = cholesky_solve(gram, rhs, n);
+    for (int64_t j = 0; j < d; j++) {
+        double s = 0.0;
+        for (int64_t a = 0; a < n; a++) {
+            s += u[a] * x[a * d + j];
+        }
+        v[j] = (float) (v[j] - s);
+    }
+}
+
+// top k principal directions of n rows of width d, through the n x n gram
+// matrix of the centred rows (n is the prompt count, far below d); each
+// eigenvector v maps back to the direction X^T v.
+static std::vector<std::vector<float>> principal_components(const float * rows, int64_t n, int64_t d, int k) {
+    std::vector<double> x, gram;
+    centered_gram(rows, n, d, x, gram);
     std::vector<std::vector<double>> eig;
     std::vector<std::vector<float>>  out;
     for (int c = 0; c < std::min<int64_t>(k, n); c++) {
@@ -257,6 +330,13 @@ std::vector<float> directions::refusal(int64_t layer) const {
         r[i] = harmful[layer * n_embd + i] - harmless[layer * n_embd + i];
     }
     normalize(r);
+    if (harmless_ridge > 0.0) {
+        if (harmless_rows.empty()) {
+            fatal("--harmless-ridge needs directions captured with --keep-rows");
+        }
+        ridge_whiten(r, &harmless_rows[layer * n_harmless * n_embd], n_harmless, n_embd, harmless_ridge);
+        normalize(r);
+    }
     const auto & basis = protected_basis(layer);
     if (!basis.empty()) {
         project_out(r, basis);

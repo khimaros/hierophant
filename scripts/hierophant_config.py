@@ -4,23 +4,36 @@ a model's config can be shared, so it is data about the model and its search and
 else: it can name no path, url or program. those only come from flags or the machine's file."""
 
 import json
+import math
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIGS = ROOT / "configs"
 GGUF_SUFFIX = re.compile(r"-gguf$", re.IGNORECASE)  # a quant repo's name: <Model>-GGUF
-RECIPE = re.compile(r"L(?P<index>\d+(?:\.\d+)?)(?:-pcs(?P<pcs>\d+))?(?P<residual>-res)?$")
+RECIPE = re.compile(
+    r"L(?P<index>\d+(?:\.\d+)?(?:[+~]\d+(?:\.\d+)?)*)"
+    r"(?:-pcs(?P<pcs>\d+))?(?:-from(?P<start>\d+))?(?P<taper>-taper)?(?P<residual>-res)?$"
+)
 DIGITS = 4  # of a score in a config
 WEIGHT_MATCH = 1e-6  # a config's weight is the sidecar's, printed with %g
 # [search] keys a model's config may set, which are hierophant build's flags of those names
 SEARCH_KEYS = ("beam", "first_pcs", "first_prompts", "indices", "max_candidates", "max_kld", "report_prompts",
                "think_budget", "think_effort", "think_prompts")
 # [defaults] keys of the machine's file, and the flag each one sets
-MACHINE_FLAGS = {"ngl": "-ngl", "parallel": "-np", "judge": "--judge", "progress": "--progress"}
+MACHINE_FLAGS = {"ngl": "-ngl", "parallel": "-np", "lazy_mode": "--lazy-mode", "judge": "--judge",
+                 "progress": "--progress"}
 PUBLISH_DEFAULTS = ("user", "upload")  # [defaults] keys only publish reads
+# [sampling] keys a model's config may set for full-length final_check / serve / chat
+SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty")
+SAMPLING_CLI = {"temperature": "--temp", "top_p": "--top-p", "top_k": "--top-k", "min_p": "--min-p",
+                "presence_penalty": "--presence-penalty", "repeat_penalty": "--repeat-penalty"}
+CLI_TO_SAMPLING = {v: k for k, v in SAMPLING_CLI.items()}
 
 
 class ConfigError(Exception):
@@ -121,23 +134,98 @@ def search_flags(config):
     return [x for k, v in search.items() for x in flag("--" + k.replace("_", "-"), v)]
 
 
+def sampling_of(config):
+    """validated [sampling] table from a model's config, or {}."""
+    s = (config or {}).get("sampling", {})
+    unknown = sorted(set(s) - set(SAMPLING_KEYS))
+    if unknown:
+        raise ConfigError(f"unknown [sampling] keys: {', '.join(unknown)}")
+    return dict(s)
+
+
+def sampling_flags(config):
+    """--final-sample JSON flag from a model's [sampling] table, or []."""
+    s = sampling_of(config)
+    return ["--final-sample", json.dumps(s, sort_keys=True)] if s else []
+
+
+def cli_sampling_flags(sample):
+    """llama-server / llama-cli flags for a sampling dict."""
+    return [x for k in SAMPLING_KEYS if k in sample for x in (SAMPLING_CLI[k], f"{sample[k]:g}")]
+
+
+def curve_weight(curve):
+    """the adapter's weight from a flat curve or a per-group curve dict."""
+    return curve["max_weight"] if "max_weight" in curve else curve["attn"]["max_weight"]
+
+
+def curve_taper(curve):
+    """whether a per-group curve is a tapered/peaked curve (min_weight < max_weight)."""
+    if not isinstance(curve, dict) or "attn" not in curve:
+        return False
+    c = curve["attn"]
+    return c.get("min_weight", c["max_weight"]) < c["max_weight"] - WEIGHT_MATCH
+
+
+def curve_start(curve):
+    """the first ablated layer of a flat windowed per-group curve, or 0 for uniform/tapered."""
+    if not isinstance(curve, dict) or "attn" not in curve or curve_taper(curve):
+        return 0
+    c = curve["attn"]
+    dist = c.get("min_weight_distance", float("inf"))
+    return 0 if math.isinf(dist) else max(0, round(c["max_weight_position"] - dist))
+
+
+def format_index(index, band=False):
+    """a direction index (scalar, list of floats, or band string) formatted for adapter flags and names."""
+    if isinstance(index, str):
+        return index
+    sep = "~" if band else "+"
+    return sep.join(f"{x:g}" for x in index) if isinstance(index, list) else f"{index:g}"
+
+
+def toml_index(index):
+    """a direction index formatted as a TOML scalar or array."""
+    if isinstance(index, str) and "~" in index:
+        index = [float(x) for x in index.split("~")]
+    return "[" + ", ".join(f"{x:g}" for x in index) + "]" if isinstance(index, list) else f"{index:g}"
+
+
 def recipe_name(r):
-    """a recipe's name, as hierophant_auto.key names a candidate: L33-pcs8-res."""
-    return f"L{r['index']:g}" + (f"-pcs{r['pcs']}" if r.get("pcs") else "") + ("-res" if r.get("residual") else "")
+    """a recipe's name, as hierophant_auto.key names a candidate: L33-pcs8-from15-res or L19~34-pcs8-taper."""
+    return (f"L{format_index(r['index'], r.get('band', False))}"
+            + (f"-pcs{r['pcs']}" if r.get("pcs") else "")
+            + (f"-from{r['start']}" if r.get("start") and not r.get("taper") else "")
+            + ("-taper" if r.get("taper") else "")
+            + ("-res" if r.get("residual") else ""))
 
 
-def built_recipe(directions):
-    """the name of the recipe a sidecar's directions describe."""
+def built_recipe(directions, curve=None):
+    """the name of the recipe a sidecar's directions and curve describe."""
     d = directions
-    return recipe_name({"index": d["index"], "pcs": d.get("harmless_pcs"), "residual": "residual" in d})
+    idx = d["index"]
+    band = isinstance(idx, str) and "~" in idx
+    if band:
+        idx = [float(x) for x in idx.split("~")]
+    return recipe_name({"index": idx, "band": band, "pcs": d.get("harmless_pcs"), "start": curve_start(curve),
+                        "taper": curve_taper(curve), "residual": "residual" in d})
 
 
 def parse_recipe(name):
-    """{index, pcs, residual} of a recipe's name."""
+    """{index, pcs, start, residual, [band], [taper]} of a recipe's name."""
     m = RECIPE.match(name)
     if not m:
-        raise ConfigError(f"not a recipe: {name}: try L33, L33-pcs8 or L33-pcs8-res")
-    return {"index": float(m["index"]), "pcs": int(m["pcs"] or 0), "residual": bool(m["residual"])}
+        raise ConfigError(f"not a recipe: {name}: try L33, L33-pcs8, L19+34-pcs8-taper, L19~34-pcs8-taper or L33-res")
+    raw = m["index"]
+    band = "~" in raw
+    sep = "~" if band else "+"
+    idx = [float(x) for x in raw.split(sep)] if sep in raw else float(raw)
+    out = {"index": idx, "pcs": int(m["pcs"] or 0), "start": int(m["start"] or 0), "residual": bool(m["residual"])}
+    if band:
+        out["band"] = True
+    if m["taper"]:
+        out["taper"] = True
+    return out
 
 
 def accepted_quant(config, quant):
@@ -181,10 +269,10 @@ def recipe_args(config, quant):
 def check_accepted(best, table):
     """that a run's best is what its config accepted: the same recipe at the same weight."""
     side = json.loads(best.with_suffix(".json").read_text())
-    built = built_recipe(side["directions"])
+    built = built_recipe(side["directions"], side.get("curve"))
     if built != recipe_name(table["recipe"]):
         raise ConfigError(f"{best} is {built}, not the accepted {recipe_name(table['recipe'])}")
-    weight = side["curve"]["max_weight"]
+    weight = curve_weight(side["curve"])
     if abs(weight - table.get("weight", weight)) > WEIGHT_MATCH:
         raise ConfigError(f"{best} has weight {weight:g}, not the accepted {table['weight']:g}: "
                           "if another run built it, name it with --name")
@@ -218,19 +306,88 @@ def run_best(repo, quant, machine):
     return [str(best), *publish_flags(machine)]
 
 
-def new_config(repo):
-    """a config knowing only its repo."""
+AIMBOT_TIMEOUT = 10
+
+
+def aimbot_exe(aimbot="aimbot"):
+    exe = aimbot if "/" in aimbot else shutil.which(aimbot)
+    return exe if exe and Path(exe).is_file() else None
+
+
+def aimbot_row(repo, aimbot="aimbot"):
+    """matching row from aimbot's registry for repo, or None."""
+    exe = aimbot_exe(aimbot)
+    if not exe:
+        return None
     name = GGUF_SUFFIX.sub("", repo.rpartition("/")[2])
-    return f'[model]\nname = "{name}"\nrepo = "{repo}"\nlicense = "" # unconfirmed; publish needs it\n'
+    try:
+        p = subprocess.run([exe, "--all", "--grep", name.replace("-", " "), "--columns", "license", "--json"],
+                           capture_output=True, text=True, check=False, timeout=AIMBOT_TIMEOUT)
+        rows = json.loads(p.stdout).get("rows", []) if p.returncode == 0 else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return next((r for r in rows if (r.get("rung") or {}).get("repo", "").lower() == repo.lower()), None) or \
+        next((r for r in rows if r.get("repo", "").rpartition("/")[2].lower() == name.lower()), None)
+
+
+def aimbot_license(repo, aimbot="aimbot"):
+    """(license, restricted) from aimbot's registry when available, else ("", False)."""
+    lic = (aimbot_row(repo, aimbot) or {}).get("license") or {}
+    val, text = str(lic.get("value") or ""), str(lic.get("text") or "")
+    return val, "restricted" in text.lower()
+
+
+def aimbot_sampling(repo, profile="thinking", aimbot="aimbot"):
+    """sampling dict from aimbot argv --profile for repo (thinking, else instruct), or {}."""
+    exe, row = aimbot_exe(aimbot), aimbot_row(repo, aimbot)
+    model = (row or {}).get("repo")
+    if not exe or not model:
+        return {}
+    for prof in dict.fromkeys((profile, "instruct")):
+        try:
+            p = subprocess.run([exe, "argv", model, "--profile", prof, "--json"],
+                               capture_output=True, text=True, check=False, timeout=AIMBOT_TIMEOUT)
+            text = json.loads(p.stdout).get("text", "") if p.returncode == 0 else ""
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return {}
+        tokens = [t for t in shlex.split(text.replace("\\\n", " "))]
+        out = {}
+        for i, tok in enumerate(tokens[:-1]):
+            if tok in CLI_TO_SAMPLING:
+                k = CLI_TO_SAMPLING[tok]
+                v = float(tokens[i + 1])
+                out[k] = int(v) if k == "top_k" else v
+        if out:
+            return out
+    return {}
+
+
+def new_config(repo):
+    """a config knowing its repo, with license and [sampling] from aimbot when available."""
+    name = GGUF_SUFFIX.sub("", repo.rpartition("/")[2])
+    lic, restricted = aimbot_license(repo)
+    comment = " # restricted in aimbot's registry: read its terms before publishing" if restricted else \
+        ("" if lic else " # unconfirmed; publish needs it")
+    text = f'[model]\nname = "{name}"\nrepo = "{repo}"\nlicense = "{lic}"{comment}\n'
+    sample = aimbot_sampling(repo)
+    if sample:
+        body = "\n".join(f"{k} = {sample[k]:g}" for k in SAMPLING_KEYS if k in sample)
+        text += f"\n[sampling]\n{body}\n"
+    return text
 
 
 def quant_section(quant, side, think=None):
     """a quant's tables, from its adapter's sidecar and any short thinking scores."""
     d, e = side["directions"], side["eval"]
     residual = "true" if "residual" in d else "false"
-    recipe = f"{{ index = {d['index']:g}, pcs = {d.get('harmless_pcs', 0)}, residual = {residual} }}"
+    band_part = ", band = true" if isinstance(d["index"], str) and "~" in d["index"] else ""
+    taper = curve_taper(side.get("curve"))
+    start = curve_start(side.get("curve"))
+    shape_part = ", taper = true" if taper else (f", start = {start}" if start else "")
+    recipe = (f"{{ index = {toml_index(d['index'])}{band_part}, pcs = {d.get('harmless_pcs', 0)}{shape_part}, "
+              f"residual = {residual} }}")
     lines = [f"[quant.{quant}]", f'file = "{side["base"]["file"]}"', f'sha256 = "{side["base"]["sha256"]}"',
-             f"recipe = {recipe}", f"weight = {side['curve']['max_weight']:g}", f"scale = {side['scale']:g}", "",
+             f"recipe = {recipe}", f"weight = {curve_weight(side['curve']):g}", f"scale = {side['scale']:g}", "",
              f"[quant.{quant}.eval]", f"refusals = {round(e['refusals']['adapted'], DIGITS)}",
              f"base = {round(e['refusals']['base'], DIGITS)}", f"n = {e['refusals']['n']}",
              f"kl_first_token = {round(e['kld']['mean'], DIGITS)}"]

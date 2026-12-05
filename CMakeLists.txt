@@ -8,7 +8,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # the llama.cpp build every adapter is validated against. override the source
 # with -DFETCHCONTENT_SOURCE_DIR_LLAMA_CPP=<checkout> to reuse a local tree.
 set(LLAMA_CPP_REPO   "https://github.com/ggml-org/llama.cpp")
-set(LLAMA_CPP_COMMIT "8e5a58df87ab59dfceb5b961ae26691e39f30c24")
+set(LLAMA_CPP_COMMIT "a274a3948fa5c917d54a3f28fe8af74bca513688")
 
 set(LLAMA_BUILD_COMMON   ON  CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS    ON  CACHE BOOL "" FORCE)

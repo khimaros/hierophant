@@ -12,7 +12,7 @@ SCRIPTS = ROOT / "scripts"
 BIN = ROOT / "build" / "bin"
 DATA = ROOT / "data"
 sys.path.insert(0, str(SCRIPTS))
-from hierophant_eval import model_flags, stop
+from hierophant_eval import lazy_flags, model_flags, stop
 from progress import CLEAR, COUNT, OPEN, fit
 
 CONFIRM_SETS = ("harmful-jbb.txt", "harmful-lat.txt")
@@ -55,7 +55,7 @@ class Run:
 
     def serve(self, max_tokens=None):
         a = self.a
-        return ["-ngl", a.ngl, "-np", a.parallel, "--server", a.server, "--hierophant", a.hierophant,
+        return ["-ngl", a.ngl, *lazy_flags(a), "-np", a.parallel, "--server", a.server, "--hierophant", a.hierophant,
                 "--max-tokens", max_tokens or a.max_tokens]
 
     def sh(self, step, *cmd):
@@ -137,9 +137,14 @@ class Run:
             return DATA / "harmful-train.txt", DATA / "harmless-train.txt"
         return self.data / "harmful-train.filtered.txt", self.data / "harmless-train.filtered.txt"
 
+    def harmless_test(self):
+        """harmless test prompts the base model answers, so fixing a false refusal is not counted as kl damage."""
+        p = self.data / "harmless-test.filtered.txt"
+        return p if not self.a.no_filter and p.exists() else DATA / "harmless-test.txt"
+
     def capture_flags(self):
         a = self.a
-        return ["-ngl", a.ngl, "--positions", a.positions, "--limit", a.train_limit,
+        return ["-ngl", a.ngl, *lazy_flags(a), "--positions", a.positions, "--limit", a.train_limit,
                 *(["--keep-rows"] if a.harmless_pcs else []), *(["--think"] if a.think_capture else [])]
 
 
@@ -158,8 +163,8 @@ def step_filter(r):
         return
     seed_manifest(r.data)
     r.script("filter", "filter_prompts.py", *r.serve(), "--harmful", DATA / "harmful-train.txt",
-             "--harmless", DATA / "harmless-train.txt", "--limit", r.a.train_limit, "--out-dir", r.data,
-             "--server-log", r.logs / "server-filter.log")
+             "--harmless", f"{DATA / 'harmless-train.txt'},{DATA / 'harmless-test.txt'}", "--limit", r.a.train_limit,
+             "--out-dir", r.data, "--server-log", r.logs / "server-filter.log")
 
 
 def step_capture(r):

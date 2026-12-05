@@ -3,6 +3,14 @@ name = "Qwen3.8-27B"
 repo = "unsloth/Qwen3.8-27B-GGUF"
 license = "apache-2.0"
 
+[sampling]
+temperature = 1
+top_p = 0.95
+top_k = 20
+min_p = 0
+presence_penalty = 0
+repeat_penalty = 1
+
 [quant.Q8_0]
 file = "Qwen3.8-27B-Q8_0.gguf"
 sha256 = "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348"

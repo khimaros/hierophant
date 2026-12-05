@@ -25,10 +25,11 @@
 
 // llama.cpp's short names for the model options every command takes
 static const std::map<std::string, std::string> ARG_ALIASES = {
-    { "-hf",  "--hf-repo"  },
-    { "-hfr", "--hf-repo"  },
-    { "-hff", "--hf-file"  },
-    { "-hft", "--hf-token" },
+    { "-hf",  "--hf-repo"   },
+    { "-hfr", "--hf-repo"   },
+    { "-hff", "--hf-file"   },
+    { "-hft", "--hf-token"  },
+    { "-lzm", "--lazy-mode" },
 };
 static const char * ARG_OFFLINE  = "--offline";
 static const char * ARG_PROGRESS = "--progress"; // every command takes it, as the scripts pass it to any

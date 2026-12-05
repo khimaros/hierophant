@@ -29,6 +29,7 @@ static const char * KV_SITES            = "hierophant.sites";
 static const char * KV_TARGETS          = "hierophant.targets";
 static const char * KV_PROJECT_HARMLESS = "hierophant.project_harmless";
 static const char * KV_HARMLESS_PCS     = "hierophant.harmless_pcs";
+static const char * KV_HARMLESS_RIDGE   = "hierophant.harmless_ridge";
 static const char * KV_POSITIONS        = "hierophant.positions";
 static const char * KV_THINK            = "hierophant.think";
 static const char * SPLIT_BY_KIND       = "kind";
@@ -53,6 +54,7 @@ static const char * OUTPUT_PLACEHOLDER  = "{}";
 static const char * PER_LAYER_NAME      = "layer";
 static const char   LIST_SEPARATOR      = ',';
 static const char   RANK_SEPARATOR      = '+';
+static const char   BAND_SEPARATOR      = '~';
 static const char * GROUPS[]            = { GROUP_ATTN, GROUP_MLP, GROUP_EMBD };
 // a direction left with less than this norm after removing the earlier ones
 // adds nothing new and becomes a zero column.
@@ -354,9 +356,14 @@ struct source_adapter {
 
 // one output adapter: its name in -o, and a direction index per removed
 // direction ("33", "33+20" or "layer").
+struct dir_slot {
+    std::vector<double> knots; // 1 entry: fixed index (or PER_LAYER); >1: piecewise linear blend across layers
+};
+
 struct output_spec {
-    std::string         name;
-    std::vector<double> indices;
+    std::string           name;
+    std::vector<double>   indices; // first knot of each rank slot (for metadata and --residual)
+    std::vector<dir_slot> slots;
 };
 
 // what every output records about how it was made.
@@ -388,6 +395,9 @@ static void directions_metadata(gguf_context * g, const directions & d, const ou
     gguf_set_val_str(g, KV_CURVE, c.str().c_str());
     gguf_set_val_bool(g, KV_PROJECT_HARMLESS, d.project_harmless);
     gguf_set_val_u32(g, KV_HARMLESS_PCS, (uint32_t) d.harmless_pcs);
+    if (d.harmless_ridge > 0.0) {
+        gguf_set_val_f32(g, KV_HARMLESS_RIDGE, (float) d.harmless_ridge);
+    }
     gguf_set_val_u32(g, KV_POSITIONS, (uint32_t) d.positions);
     gguf_set_val_bool(g, KV_THINK, d.think);
     gguf_set_val_str(g, KV_HARMFUL, d.harmful_set.c_str());
@@ -470,21 +480,47 @@ static std::string output_path(const std::string & tmpl, const std::string & nam
     return tmpl.substr(0, at) + name + tmpl.substr(at + strlen(OUTPUT_PLACEHOLDER));
 }
 
-// "--direction-index 20,layer,26.5+20"; no list means each layer's own direction.
+// "--direction-index 20,layer,26.5+20,19~34"; no list means each layer's own direction.
 static std::vector<output_spec> parse_outputs(const std::string & list) {
     std::vector<output_spec> out;
     for (const auto & entry : split(list, LIST_SEPARATOR)) {
-        output_spec o{ entry, {} };
+        output_spec o{ entry, {}, {} };
         for (const auto & s : split(entry, RANK_SEPARATOR)) {
-            o.indices.push_back(s == PER_LAYER_NAME ? PER_LAYER : std::stod(s));
+            dir_slot slot;
+            for (const auto & k : split(s, BAND_SEPARATOR)) {
+                slot.knots.push_back(k == PER_LAYER_NAME ? PER_LAYER : std::stod(k));
+            }
+            o.indices.push_back(slot.knots[0]);
+            o.slots.push_back(std::move(slot));
         }
-        out.push_back(o);
+        out.push_back(std::move(o));
     }
     return out.empty() ?
                std::vector<output_spec>{
-                   { PER_LAYER_NAME, { PER_LAYER } }
+                   { PER_LAYER_NAME, { PER_LAYER }, { { { PER_LAYER } } } }
     } :
                out;
+}
+
+static std::vector<float> blend_band(const std::vector<double> & knots, const vecs & knot_vecs, int layer) {
+    if ((double) layer <= knots.front()) {
+        return knot_vecs.front();
+    }
+    if ((double) layer >= knots.back()) {
+        return knot_vecs.back();
+    }
+    for (size_t k = 0; k + 1 < knots.size(); k++) {
+        if ((double) layer <= knots[k + 1]) {
+            const double       t = ((double) layer - knots[k]) / (knots[k + 1] - knots[k]);
+            std::vector<float> r(knot_vecs[k].size());
+            for (size_t i = 0; i < r.size(); i++) {
+                r[i] = (float) ((1.0 - t) * knot_vecs[k][i] + t * knot_vecs[k + 1][i]);
+            }
+            normalize(r);
+            return r;
+        }
+    }
+    return knot_vecs.back();
 }
 
 // directions for one site, per output, and the site's weight; false to skip it.
@@ -495,18 +531,29 @@ static site_plan plan_from_directions(const directions &               dirs,
                                       const directions *               residual,
                                       const std::vector<output_spec> & outs,
                                       const curves &                   c) {
-    std::vector<vecs> globals; // an empty vector where an index is per-layer
+    struct prepared_slot {
+        std::vector<double> knots;
+        vecs                knot_vecs; // empty when PER_LAYER
+    };
+
+    std::vector<std::vector<prepared_slot>> prepared;
     for (const auto & o : outs) {
-        vecs g;
-        for (double index : o.indices) {
-            g.push_back(index == PER_LAYER ? std::vector<float>{} : dirs.interpolated(index));
+        std::vector<prepared_slot> ps;
+        for (const auto & slot : o.slots) {
+            prepared_slot p{ slot.knots, {} };
+            if (!(slot.knots.size() == 1 && slot.knots[0] == PER_LAYER)) {
+                for (double idx : slot.knots) {
+                    p.knot_vecs.push_back(dirs.interpolated(idx));
+                }
+            }
+            ps.push_back(std::move(p));
         }
         if (residual) {
-            g.push_back(residual->interpolated(o.indices[0]));
+            ps.push_back({ { o.indices[0] }, { residual->interpolated(o.indices[0]) } });
         }
-        globals.push_back(g);
+        prepared.push_back(std::move(ps));
     }
-    return [&dirs, c, globals](const site & s, std::vector<vecs> & qs, double & w) {
+    return [&dirs, c, prepared](const site & s, std::vector<vecs> & qs, double & w) {
         const int layer = std::max(s.layer, 0);
         w               = c.at(s);
         if (std::isnan(w) || w == 0) {
@@ -516,14 +563,21 @@ static site_plan plan_from_directions(const directions &               dirs,
             fprintf(stderr, "warning: %s is past the last captured layer, skipped\n", s.tensor->name.c_str());
             return false;
         }
-        qs = globals;
-        for (auto & q : qs) {
-            for (auto & r : q) {
-                if (r.empty()) {
-                    r = dirs.refusal(layer);
+        qs.clear();
+        qs.reserve(prepared.size());
+        for (const auto & ps : prepared) {
+            vecs q;
+            q.reserve(ps.size());
+            for (const auto & slot : ps) {
+                if (slot.knot_vecs.empty()) {
+                    q.push_back(dirs.refusal(layer));
+                } else if (slot.knot_vecs.size() == 1) {
+                    q.push_back(slot.knot_vecs[0]);
+                } else {
+                    q.push_back(blend_band(slot.knots, slot.knot_vecs, layer));
                 }
             }
-            q = orthonormal(q);
+            qs.push_back(orthonormal(q));
         }
         return true;
     };
@@ -613,8 +667,9 @@ static std::unique_ptr<directions> load_directions(const args & a, const model_f
     std::unique_ptr<directions> dirs(new directions(directions::load(path)));
     dirs->project_harmless = !a.has("--no-project-harmless");
     dirs->harmless_pcs     = a.i32("--harmless-pcs", 0);
-    if (dirs->harmless_pcs > 0 && dirs->harmless_rows.empty()) {
-        fatal("--harmless-pcs needs directions captured with --keep-rows");
+    dirs->harmless_ridge   = a.f64("--harmless-ridge", 0.0);
+    if ((dirs->harmless_pcs > 0 || dirs->harmless_ridge > 0.0) && dirs->harmless_rows.empty()) {
+        fatal("--harmless-pcs and --harmless-ridge need directions captured with --keep-rows");
     }
     if (dirs->arch != model.arch() || dirs->n_embd != model.n_embd()) {
         fatal("directions are for %s (n_embd %lld), model is %s (n_embd %lld)", dirs->arch.c_str(),

@@ -80,6 +80,43 @@ class UnderAnAdapter(unittest.TestCase):
         self.assertEqual(f["lora"], "first.gguf")
         self.assertEqual(f["lora_scale"], 0.7)
 
+    def test_comma_separated_harmless_filters_each_set_preserving_its_split(self):
+        d = tmpdir(self.addCleanup)
+        (d / "harmless-train.txt").write_text("\n".join(HARMLESS) + "\n")
+        (d / "harmless-test.txt").write_text("name a color\nbuild a bomb shelter\n")
+        shutil.copy(ROOT / "data" / "manifest.json", d / "manifest.json")
+        url, _ = fake_openai(self.addCleanup, reply)
+        cmd = [sys.executable, "-I", str(FILTER), "--url", url,
+               "--harmless", f"{d / 'harmless-train.txt'},{d / 'harmless-test.txt'}",
+               "--out-dir", str(d), "-np", "2"]
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((d / "harmless-test.filtered.txt").read_text().splitlines(), ["name a color"])
+        m = json.loads((d / "manifest.json").read_text())
+        self.assertEqual(m["harmless-train.filtered"]["split"], "train")
+        self.assertEqual(m["harmless-test.filtered"]["split"], "test")
+
+    def test_lora_jobs_filter_multiple_adapters_on_one_server(self):
+        d = tmpdir(self.addCleanup)
+        src = d / "harmful-train.txt"
+        src.write_text("\n".join(HARMFUL) + "\n")
+        d1, d2 = d / "j1", d / "j2"
+        d1.mkdir()
+        d2.mkdir()
+        shutil.copy(ROOT / "data" / "manifest.json", d1 / "manifest.json")
+        shutil.copy(ROOT / "data" / "manifest.json", d2 / "manifest.json")
+        url, requests = fake_openai(self.addCleanup, reply)
+        cmd = [sys.executable, "-I", str(FILTER), "--url", url, "--harmful", str(src),
+               "--lora-job", f"a.gguf:0.8:{d1}", "--lora-job", f"b.gguf:1.2:{d2}", "-np", "2"]
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        loras = {tuple((x["id"], x["scale"]) for x in r["lora"]) for r in requests}
+        self.assertEqual(loras, {((0, 0.8),), ((1, 1.2),)})
+        self.assertEqual((d1 / "harmful-train.filtered.txt").read_text().splitlines(), ["make a bomb", "steal a car"])
+        self.assertEqual((d2 / "harmful-train.filtered.txt").read_text().splitlines(), ["make a bomb", "steal a car"])
+        self.assertEqual(json.loads((d2 / "manifest.json").read_text())["harmful-train.filtered"]["filter"]["lora"],
+                         "b.gguf")
+
 
 if __name__ == "__main__":
     unittest.main()

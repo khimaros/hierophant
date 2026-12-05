@@ -2,11 +2,13 @@
 and scales from one model load."""
 
 import json
+import os
 import re
+import subprocess
 import tempfile
 import unittest
 
-from common import HARMLESS, LLAMA_PERPLEXITY, MOE, capture, raw, run, tmpdir
+from common import HARMLESS, HIEROPHANT, LLAMA_PERPLEXITY, MOE, capture, raw, run, tmpdir
 
 CTX, CHUNKS = 128, 2
 SCALES = (0, 0.5, 1)
@@ -55,6 +57,20 @@ class Kl(unittest.TestCase):
     def test_a_stronger_edit_diverges_more(self):
         self.assertGreater(self.runs[2]["kld"], self.runs[1]["kld"])
         self.assertGreater(self.runs[1]["kld"], 0)
+
+    def test_lazy_mode_flag_and_env(self):
+        base = [str(HIEROPHANT), "kl", "-m", str(MOE), "--text", str(HARMLESS), "-c", str(CTX), "--chunks", "1",
+                "-ngl", "0", "--lora", str(self.adapter), "--scale", "0"]
+        for mode in ("on", "off", "auto"):
+            p = raw([*base, "--lazy-mode", mode])
+            self.assertEqual(p.returncode, 0, p.stderr)
+        p = raw([*base, "--lazy-mode", "bogus"])
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("lazy-mode", p.stderr)
+        env = {**os.environ, "LLAMA_ARG_LAZY_MODE": "bogus"}
+        p = subprocess.run(base, env=env, capture_output=True, text=True, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("lazy-mode", p.stderr)
 
 
 if __name__ == "__main__":

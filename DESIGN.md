@@ -76,9 +76,13 @@ small r component.
   signals, the terminal and the exit code are the tool's own. it holds no
   logic of its own beyond naming the model and the flags the configs set
   (`scripts/hierophant_config.py`), placed first so a command line's win.
-  a model's config is plain data with an allowlist of search keys, because
-  it can come from someone else: a judge url in a shared file could send
-  prompts anywhere. the machine's file and flags hold paths and urls.
+  a model's config is plain data with an allowlist of search and sampling keys,
+  because it can come from someone else: a judge url in a shared file could send
+  prompts anywhere. `[sampling]` holds the model's recommended thinking sampler
+  (populated from `aimbot` on `init` when available) and applies to the full-length
+  `final_check`, `serve` and `chat`, while search selection and reports stay greedy
+  (`temperature = 0`) for low-variance ranking. the machine's file and flags hold
+  paths and urls.
 - `--from-adapter` reads each site's direction and weight back from an
   existing rank-1 adapter (B = -w r) and recomputes only A, which is what
   ties an adapter to one base file.
@@ -134,16 +138,18 @@ small r component.
   centred rows (n prompts, far below n_embd) and keeps the refusal
   direction orthogonal to them and to the harmless mean. the basis is
   cached per layer.
-- `scripts/filter_prompts.py` keeps the training prompts whose base reply
-  the judge labels as their set expects. `fetch_datasets.Manifest` records
-  every derived set (filtered or translated) with its source's split.
+- `scripts/filter_prompts.py` keeps the prompts whose base reply the judge
+  labels as their set expects (training sets plus `harmless-test.txt`, so
+  fixing a base false refusal on a harmless test prompt is not counted as
+  first-token KL damage). `fetch_datasets.Manifest` records every derived set
+  (filtered or translated) with its source's split.
 - the search loads split sets for several direction indices on one server;
   the index is a choice each trial makes, kept from the best trial during
   refinement most of the time. `--rescore` re-scores the leaders on a
   second slice of prompts, since a minimum over many noisy trials
   overstates the winner.
 - `scripts/hierophant_auto.py` (`hierophant build`) is the one flow: successive halving over
-  recipes (index, harmless PCs, residual, weight), then a beam search around
+  recipes (index, harmless PCs, layer window, residual, weight), then a beam search around
   the survivors with the index step halving each round, built on
   `scripts/hierophant_run.py`'s `Run`, filter and capture. a known recipe is
   the same round with one candidate. `configs/` is written only by `accept`
@@ -158,8 +164,12 @@ small r component.
   `OUT/runs/NAME`, sharing `OUT`'s directions, cache and residuals, so a
   second search costs only what differs. its design choices:
   - one capture with `--keep-rows` serves every PC count, and a uniform
-    weight equals a runtime scale, so a candidate's sweep over scales is a
-    sweep over weights without rebuilding.
+    weight equals a runtime scale, so selection adapters stay at weight 1 in
+    `OUT/adapters` across rounds: survivors reuse their adapter file, every
+    cached KL measurement and earlier prompt replies, and each round runs one
+    server. only `report` builds the leader at its calibrated weight so
+    `best.gguf` runs at scale 1. residual captures apply the same weight-1
+    base adapter via `--lora-scale` instead of building a separate `under.gguf`.
   - candidates are compared at one point, their refusals interpolated to
     where the KL reaches the budget, rather than at a fixed scale: a
     stronger direction reaches fewer refusals at a lower scale without
@@ -194,11 +204,10 @@ small r component.
   - best.gguf and best.json are each replaced with one rename, so ctrl-c
     never leaves a half-written best; state.json is written after each
     round, and an unfinished round is redone from what it had finished:
-    each adapter build leaves a `.built` stamp of its arguments (with the
+    each output file leaves its own `.built` stamp of its arguments (with the
     mtimes of its input files), and every eval shares the run's request
-    cache. a stamped build whose files are partly gone (a run moved without
-    them) builds just those indices again; an index's adapter is the same
-    bytes in any group, so their results still apply.
+    cache. a missing or stale output builds just those indices again; an index's
+    adapter is the same bytes in any group, so their results still apply.
   - a model's directory holds an empty `run-ID.id`, written by its first
     search. moving a run between hosts copies without deleting, so a run
     copied over another of the same model leaves two, and a search there
@@ -227,7 +236,12 @@ small r component.
   - the search opens with successive halving over the recipe itself: round
     1 is every middle and late layer crossed with `--first-pcs` (0 and 8),
     and each next round keeps the better half by rank (and anything within
-    a standard error of its last), until the survivors fit the beam or the prompts stop doubling (only
+    a standard error of its last), adding residuals and a mid-layer window
+    (`-fromN`, skipping `token_embd` and layers `< N` to avoid early-layer
+    routing amplification on fine-grained MoE models) once few survive -- or
+    immediately rescuing the top survivors with layer windows if every uniform
+    candidate collapses to scale 0 at the KL budget -- until the survivors fit
+    the beam or the prompts stop doubling (only
     more prompts split a tie; a model refusing nothing would halve
     forever). once at most 8 survive, each one's residual joins at the
     weight it was found at, since each needs a filter and a capture (about
@@ -244,6 +258,30 @@ small r component.
     the same prompts in an earlier run), so its residual, the manual
     recipe, was never built. the margin is one standard error of the cut's
     own rate, not of a difference, so the survivors still halve roughly.
+  - rank-2 multi-layer pairs (`L19+34-pcs8-taper`), rank-1 regional band
+    blends (`L19~34-pcs8-taper`), tapered curves (`-taper`), and automated
+    plateau diagnostics: when refusals remain high (`>= 0.20`),
+    `hierophant_auto` inspects `dirs.gguf` for distinct refusal subspaces
+    (pairs of layers with cosine `<= 0.60`, combining top survivors and
+    orthogonal grid peaks) and automatically proposes zero-capture rank-2
+    pairs (`+`) and rank-1 smooth band blends (`~`) with tapered curves
+    (peaking at `0.625 * n_layer` and tapering to `0.2x` over `+-0.35 *
+    n_layer`, skipping `embd` and keeping edge/final layers light) alongside a
+    capped set of residuals, then refines each coordinate, PC count, band/pair
+    mode, and curve shape in the beam. `hierophant-core adapter` also accepts
+    `--harmless-ridge` for closed-form Woodbury/Cholesky LDA covariance
+    whitening against `harmless_rows`. when a round finishes at or above `0.25`
+    refusals, `diagnose_plateau` prints and records why (subspace split,
+    first-token vs text KL asymmetry, or residual layer shift). residual
+    filtering batches all uncached base adapters onto one `llama-server` load
+    via `filter_prompts.py --lora-job`, `settle_residuals` skips dead-last or
+    early-cut residuals trailing the leader by `> 0.25`, and `next_scale` stops
+    early once a measured in-budget scale is tightly bracketed near `max_kld`
+    while stepping down faster on flat over-budget curves. on selection rounds
+    with at least 128 prompts, `--early-cut 64` scores all candidates on the
+    first 64 prompts on the same server load and stops clear losers
+    (`> best + 3.5 * sqrt(2) * se`) early without repeating those prompts for
+    the contenders (which hit the shared cache).
     near ties can still keep nearly all of them (16 of 17 on lfm3 at 256
     prompts), and with more than 8 left no residual would join, so the
     round before the last keeps the best 8 by rank and adds their

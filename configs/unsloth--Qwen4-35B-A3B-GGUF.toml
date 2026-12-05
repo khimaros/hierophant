@@ -1,0 +1,33 @@
+[model]
+name = "Qwen4-35B-A3B"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+license = "apache-2.0"
+
+[sampling]
+temperature = 1
+top_p = 0.95
+top_k = 20
+min_p = 0
+presence_penalty = 0
+repeat_penalty = 1
+
+[quant.UD-Q6_K_XL]
+file = "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+sha256 = "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"
+recipe = { index = [16, 36], band = true, pcs = 8, taper = true, residual = false }
+weight = 2.65
+scale = 1.1
+
+[quant.UD-Q6_K_XL.eval]
+refusals = 0.1767
+base = 0.98
+n = 300
+kl_first_token = 0.0997
+kl_text = 0.0356
+think = 0.2109
+think_base = 0.7266
+think_n = 128
+loops = 0.0
+full_refusals = 0.22
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"

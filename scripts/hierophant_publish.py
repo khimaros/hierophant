@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hierophant_config import built_recipe, recipe_name
+from hierophant_config import built_recipe, curve_start, curve_taper, recipe_name
 from hierophant_eval import entry
 from hierophant_preview import write_preview
 
@@ -75,14 +75,24 @@ def staged(out, model):
     return found
 
 
-def recipe_of(d):
-    """a sidecar's directions as a short recipe: L34, 8 harmless PCs, a residual."""
+def recipe_of(d, curve=None):
+    """a sidecar's directions and curve as a short recipe: L34, 8 harmless PCs, tapered, a residual."""
     index = d.get("index")
-    where = "per-layer" if index is None else "+".join(f"L{i:g}" for i in (index if isinstance(index, list)
-                                                                            else [index]))
+    if index is None:
+        where = "per-layer"
+    elif isinstance(index, str):
+        where = f"L{index}"
+    else:
+        where = "+".join(f"L{i:g}" for i in (index if isinstance(index, list) else [index]))
     parts = [where]
     if d.get("harmless_pcs"):
         parts.append(f"{d['harmless_pcs']} harmless PCs")
+    if curve_taper(curve):
+        parts.append("tapered")
+    else:
+        start = curve_start(curve)
+        if start:
+            parts.append(f"from L{start}")
     if "residual" in d:
         parts.append("a residual")
     return ", ".join(parts)
@@ -111,7 +121,7 @@ def row_of(quant, stem, s):
     final = s["eval"].get("final")
     loops = f"{final['loops']:.2f} (n={final['n']})" if final else "-"
     return (f"| {quant} | {stem}.gguf | {s['base']['sha256'][:SHA_CHARS]} | {s.get('llama_cpp', '-')[:COMMIT_CHARS]} "
-            f"| {served(s):g} | {recipe_of(s['directions'])} "
+            f"| {served(s):g} | {recipe_of(s['directions'], s.get('curve'))} "
             f"| {r['base']:.2f} -> {at['refusals']:.2f} (n={r['n']}) | {at['kld']:.3f} | {seq} | {loops} |")
 
 
@@ -187,7 +197,7 @@ def stage(a):
         stem = f"{model}{NAME_TAG}{quant}"
         shutil.copy(lora, out / f"{stem}.gguf")
         shutil.copy(lora.with_suffix(".json"), out / f"{stem}.json")
-        published = built_recipe(side["directions"])
+        published = built_recipe(side["directions"], side.get("curve"))
         ladder = [{**x, "published": x["recipe"] == published} for x in ladder_of(lora.parent)]
         if ladder:
             (out / f"{LADDER}{quant}.json").write_text(json.dumps(ladder, indent=2) + "\n")

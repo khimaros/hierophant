@@ -62,14 +62,19 @@ several:
 ```
 
 `status` alone lists every config. a `[search]` table sets `build`'s flags
-for that model (`think_effort = "low"`). a config can be shared, so it can
-only set search settings: paths, URLs and programs come from flags or from
+for that model (`think_effort = "low"`), and an optional `[sampling]` table
+(`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repeat_penalty`,
+auto-populated from `aimbot` when `./hierophant init` runs) sets the sampler
+used for full-length `final_check`, `serve` and `chat` while search selection
+stays greedy. a config can be shared, so it can only set model/search/sampling
+settings: paths, URLs and programs come from flags or from
 `~/.config/hierophant/config.toml`, which holds what belongs to the machine:
 
 ```toml
 [defaults]
 ngl = 99
 parallel = 32
+lazy_mode = "auto"  # on only when model size exceeds host RAM minus 24 GiB headroom
 progress = true
 judge = "markers"
 user = "khimaros"   # who `publish` stages for
@@ -78,7 +83,8 @@ upload = true       # `publish MODEL` uploads as well as stages
 
 a flag on the command line always wins, and `./hierophant config MODEL`
 prints the flags a command gets from these files. `./hierophant init REPO`
-writes a new config.
+writes a new config (filling `license` and `[sampling]` from `aimbot` when
+available).
 
 a build on another machine writes its config there, and a launch (below)
 brings it back; the newer copy of a config wins, so review it with
@@ -175,17 +181,27 @@ how it decides:
   however close the scores, and anything within a standard error of the
   last of it, which its prompts cannot tell apart, at the weights they were
   found to reach the budget at. once at most 8 are left, or at the latest
-  before the last round, which keeps only the best 8, each survivor's
-  residual direction joins them (what the adapter still refuses, removed as
-  well), which needs a filter and a capture of its own. a residual that
-  lands more than 10% from the weight it was captured under is captured
-  again there and scored once more in that round, since its first score
-  came from a capture made too strong. which recipe helps
+  before the last round, which keeps only the best 8, mid-layer windows
+  (`-fromN`), tapered curves (`-taper`, peaking in the mid-late core and
+  tapering to 0.2x at the edges while skipping `token_embd`), and residuals
+  join them (capped to the top `beam` bases when multi-layer pairs trigger).
+  if uniform weights collapse at the KL budget, the top survivors are rescued
+  with layer windows immediately; if refusals stay high (`>= 0.20`) and
+  `dirs.gguf` shows low-cosine refusal subspaces across depth (`cos <= 0.60`),
+  rank-2 pairs (`L16+36-pcs8-taper`) and rank-1 regional band blends
+  (`L16~36-pcs8-taper`) are proposed automatically, and rounds ending at or
+  above `0.25` refusals log a plateau diagnostic. residuals are filtered in
+  one `llama-server` load via `filter_prompts.py --lora-job`, and a residual
+  that lands more than 10% from the weight it was captured under is captured
+  again unless it was early-cut or trails the leader by more than `0.25`.
+  selection rounds with `>= 128` prompts run `--early-cut 64` on the same
+  server load to stop clear losers after 64 prompts. which recipe helps
   depends on the layer, so no layer is settled before its recipes are
   tried. halving stops once the survivors fit the beam, or at full
   prompts, where more prompts can no longer split a tie.
 - each round after that keeps up to `--beam` (4) leaders: the best of each
-  shape (harmless PC count, residual or not), so a recipe change is not
+  shape (harmless PC count, residual or not, uniform/windowed/tapered, rank,
+  and pair vs band blend), so a recipe change is not
   crowded out by neighbouring layers of one, then more of a shape while
   they are within the noise of the leader. it tries their
   neighbours, one change at a time, member by member from the leader down
@@ -427,7 +443,9 @@ an adapter is only valid on the base whose SHA-256 its sidecar records.
   per entry from a single pass over the weights.
 - `--direction-index 33+20` removes both directions at once, as a rank-2
   adapter (any number can be joined with `+`). a direction already inside
-  the span of the earlier ones adds a zero column.
+  the span of the earlier ones adds a zero column. `--direction-index 16~36`
+  stays rank 1 and blends linearly from `L16` to `L36` across layers (clamped
+  outside the knots).
 - `scripts/projection.py BASE ADAPTED --adapter A` compares a capture with
   one taken through adapter A (`capture --lora A`) and shows how much of A's
   direction is left at each layer, reading the direction from A itself.
@@ -448,7 +466,9 @@ an adapter is only valid on the base whose SHA-256 its sidecar records.
   and beats its group's curve.
 - `--harmless-pcs K` also keeps the direction orthogonal to the top K
   principal components of the harmless prompts' residuals, the directions
-  harmless prompts vary along most. it needs a capture with `--keep-rows`.
+  harmless prompts vary along most. `--harmless-ridge R` instead applies
+  closed-form Woodbury/Cholesky LDA covariance whitening scaled to the mean
+  harmless eigenvalue. both need a capture with `--keep-rows`.
 - `--targets K,K` limits the sites to these tensor kinds (e.g.
   `attn_output,ffn_down_exps`). a kind `info` lists as unclassified can be
   added here.
@@ -523,7 +543,11 @@ an adapter is only valid on the base whose SHA-256 its sidecar records.
   request per token.
 - `--offset N` skips the first N prompts of each set. a search that tuned
   on `--limit 50` is confirmed on the other half with `--offset 50`.
-  `--harmless-offset` gives the harmless set its own offset.
+  `--harmless-offset` and `--harmless-limit` (`0` for all rows) give the
+  harmless set its own slice. `--sample JSON` applies sampler settings only to
+  reply generation (keeping KL and judge greedy) and splits the reply cache
+  key. `--early-cut N` (with `--at-budget`) scores the first N prompts across
+  adapters on one server load and stops clear losers early.
 - `--kld-text data/wikitext-test.txt` also records each adapter's mean KL
   over every position of the text at each scale (`--kld-ctx`,
   `--kld-chunks`), the measure model cards usually publish: `hierophant
@@ -554,7 +578,11 @@ model's config and says so on its first line:
   residual capture and a held-out eval, then records the numbers in the
   config. an accepted recipe on another quant counts, though whether it
   carries over is what that eval measures.
-- `--search` searches anyway, and `--recipe L33-pcs8-res` builds any recipe.
+- `--search` searches anyway, and `--recipe L33-pcs8-res`,
+  `--recipe L19-pcs8-from15`, `--recipe L19+34-pcs8-taper`, or
+  `--recipe L16~36-pcs8-taper` builds any recipe (`-fromN` skips `token_embd`
+  and layers below `N`; `-taper` peaks in the mid-late core and tapers edge
+  layers to 0.2x; `A~B` blends directions across layers at rank 1).
   a search never replaces an accepted recipe: it prints the winner, and
   `./hierophant accept MODEL [RECIPE]` writes it over. `--no-accept` leaves
   the config alone.

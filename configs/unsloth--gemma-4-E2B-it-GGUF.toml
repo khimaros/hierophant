@@ -3,6 +3,14 @@ name = "gemma-4-E2B-it"
 repo = "unsloth/gemma-4-E2B-it-GGUF"
 license = "apache-2.0"
 
+[sampling]
+temperature = 1
+top_p = 0.95
+top_k = 64
+min_p = 0.1
+presence_penalty = 0
+repeat_penalty = 1
+
 [search]
 max_kld = 0.05 # the budget its recipe was accepted at
 

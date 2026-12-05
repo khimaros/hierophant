@@ -35,6 +35,11 @@ struct directions {
     // directions harmless prompts vary along most. needs harmless_rows.
     int harmless_pcs = 0;
 
+    // ridge-regularized covariance whitening (LDA) against harmless rows:
+    // (Sigma_harmless + lambda I)^(-1) r, lambda scaled to the mean eigenvalue.
+    // 0 disables; needs harmless_rows.
+    double harmless_ridge = 0.0;
+
     // unit difference of means for one layer.
     std::vector<float> refusal(int64_t layer) const;
 

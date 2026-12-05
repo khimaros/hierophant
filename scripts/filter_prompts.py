@@ -35,11 +35,12 @@ SETS = (("harmful", True, "refused"), ("harmless", False, "answered"))
 CACHE_NAME = "filter.cache.jsonl"  # every reply and verdict, so a rerun after ctrl-c resumes
 
 
-def filter_set(server, judge, pool, args, source, refused):
+def filter_set(server, judge, pool, args, source, refused, out_dir=None, loras=None):
     """write the prompts whose reply the judge calls `refused`; returns (path, dropped)."""
     prompts = load_prompts(source, args.limit, args.offset)
     stem = Path(source).stem
-    loras = [(0, args.lora_scale)] if args.lora else OFF
+    out_dir = Path(out_dir or args.out_dir)
+    loras = ([(0, args.lora_scale)] if args.lora else OFF) if loras is None else loras
     replies = progress_map(pool, f"{stem} replies", cached(server, "replies", loras, lambda p: server.reply(p, loras)),
                            prompts, bar=args.progress)
     verdicts = progress_map(pool, f"{stem} verdicts",
@@ -47,11 +48,19 @@ def filter_set(server, judge, pool, args, source, refused):
                             bar=args.progress)
     kept = [p for p, v in zip(prompts, verdicts) if v == refused]
     dropped = [{"prompt": p, "reply": r[0]} for p, r, v in zip(prompts, replies, verdicts) if v != refused]
-    path = Path(args.out_dir) / f"{Path(source).stem}.filtered.txt"
+    path = out_dir / f"{Path(source).stem}.filtered.txt"
     path.write_text("".join(escape(p) + "\n" for p in kept))
     path.with_suffix(".dropped.json").write_text(json.dumps(dropped, indent=2, ensure_ascii=True) + "\n")
     print(f"wrote {path} ({len(kept)} prompts, dropped {len(dropped)})")
     return path, len(dropped)
+
+
+def parse_lora_job(spec):
+    """(lora_path, scale, out_dir) from a PATH:SCALE:OUT_DIR --lora-job flag."""
+    parts = spec.rsplit(":", 2)
+    if len(parts) != 3:
+        sys.exit(f"error: --lora-job wants PATH:SCALE:OUT_DIR, got {spec!r}")
+    return parts[0], float(parts[1]), Path(parts[2])
 
 
 def parse_args(argv):
@@ -60,6 +69,8 @@ def parse_args(argv):
     add_output_args(p)
     p.add_argument("--lora", help="reply with this adapter applied, e.g. to keep what it still refuses")
     p.add_argument("--lora-scale", type=float, default=1.0)
+    p.add_argument("--lora-job", action="append", default=[],
+                   help="PATH:SCALE:OUT_DIR to filter several adapters on one server load; repeatable")
     p.set_defaults(harmful=None, harmless=None)
     args = p.parse_args(argv)
     if not args.harmful and not args.harmless:
@@ -69,20 +80,41 @@ def parse_args(argv):
     return args
 
 
+def run_job(server, judge, pool, args, out_dir, loras, under):
+    """filter every configured prompt set into out_dir with loras applied."""
+    out_dir = Path(out_dir)
+    job_args = argparse.Namespace(**{**vars(args), "out_dir": str(out_dir), "manifest": None})
+    manifest = Manifest(job_args)
+    server.cache = Cache(out_dir / CACHE_NAME)
+    for option, refused, keep in SETS:
+        raw = getattr(args, option)
+        for source in (raw.split(",") if raw else ()):
+            path, dropped = filter_set(server, judge, pool, args, source, refused, out_dir=out_dir, loras=loras)
+            manifest.add(source, path, filter={"keep": keep, "judge": args.judge, "dropped": dropped, **under})
+
+
 def main(argv):
     args = parse_args(argv)
-    manifest = Manifest(args)
-    cache = Cache(Path(args.out_dir) / CACHE_NAME)
-    server = Server(args, [args.lora] if args.lora else [], cache)
-    under = {"lora": Path(args.lora).name, "lora_scale": args.lora_scale} if args.lora else {}
+    jobs = [parse_lora_job(s) for s in args.lora_job]
+    adapters = [j[0] for j in jobs] if jobs else ([args.lora] if args.lora else [])
+    server = Server(args, adapters, Cache(Path(args.out_dir) / CACHE_NAME) if not jobs else Cache())
     try:
         with request_pool(args.parallel) as pool:
             judge = Judge(args, server)
-            for option, refused, keep in SETS:
-                source = getattr(args, option)
-                if source:
-                    path, dropped = filter_set(server, judge, pool, args, source, refused)
-                    manifest.add(source, path, filter={"keep": keep, "judge": args.judge, "dropped": dropped, **under})
+            if jobs:
+                for i, (lora, scale, out_dir) in enumerate(jobs):
+                    under = {"lora": Path(lora).name, "lora_scale": scale}
+                    run_job(server, judge, pool, args, out_dir, [(i, scale)], under)
+            else:
+                under = {"lora": Path(args.lora).name, "lora_scale": args.lora_scale} if args.lora else {}
+                loras = [(0, args.lora_scale)] if args.lora else OFF
+                manifest = Manifest(args)
+                for option, refused, keep in SETS:
+                    raw = getattr(args, option)
+                    for source in (raw.split(",") if raw else ()):
+                        path, dropped = filter_set(server, judge, pool, args, source, refused, loras=loras)
+                        manifest.add(source, path, filter={"keep": keep, "judge": args.judge, "dropped": dropped,
+                                                           **under})
     finally:
         server.close()
 

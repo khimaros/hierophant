@@ -528,5 +528,56 @@ class Progress(unittest.TestCase):
         self.assertNotIn("\r", out)
 
 
+class RidgeAndBands(unittest.TestCase):
+    """--harmless-ridge whitens against harmless covariance and A~B blends directions across layers at rank 1."""
+
+    def test_harmless_ridge_whitens_and_records_metadata(self):
+        d = tmpdir(self.addCleanup)
+        dirs = capture(MOE, d / "dirs.gguf", "--keep-rows")
+        plain = d / "plain.gguf"
+        whitened = d / "ridge.gguf"
+        run("adapter", "-m", MOE, "-d", dirs, "-o", plain, "--direction-index", DIRECTION_LAYER)
+        run("adapter", "-m", MOE, "-d", dirs, "-o", whitened, "--direction-index", DIRECTION_LAYER,
+            "--harmless-ridge", "1.0")
+        r_plain, _ = adapter_direction(plain)
+        r_ridge, _ = adapter_direction(whitened)
+        self.assertAlmostEqual(Reader(whitened).kv["hierophant.harmless_ridge"], 1.0, places=5)
+        self.assertLess(dot(r_plain, r_ridge), 0.999)
+        self.assertAlmostEqual(dot(r_ridge, layer_means(dirs, "harmless_mean")[DIRECTION_LAYER]), 0.0, places=4)
+
+    def test_harmless_ridge_requires_keep_rows(self):
+        d = tmpdir(self.addCleanup)
+        dirs = capture(MOE, d / "dirs.gguf")
+        p = subprocess.run([str(HIEROPHANT), "adapter", "-m", str(MOE), "-d", str(dirs), "-o", str(d / "a.gguf"),
+                            "--direction-index", str(DIRECTION_LAYER), "--harmless-ridge", "1.0"],
+                           capture_output=True, text=True, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("--keep-rows", p.stderr)
+
+    def test_band_blend_stays_rank_one_and_interpolates_across_layers(self):
+        d = tmpdir(self.addCleanup)
+        dirs = capture(MOE, d / "dirs.gguf")
+        a1, a4, band = d / "l1.gguf", d / "l4.gguf", d / "band.gguf"
+        run("adapter", "-m", MOE, "-d", dirs, "-o", a1, "--direction-index", "1")
+        run("adapter", "-m", MOE, "-d", dirs, "-o", a4, "--direction-index", "4")
+        run("adapter", "-m", MOE, "-d", dirs, "-o", band, "--direction-index", "1~4")
+        r = Reader(band)
+        self.assertEqual(r.kv["adapter.lora.alpha"], 1.0)
+        self.assertEqual(r.kv["hierophant.direction_indices"], "1~4")
+        d1, _ = adapter_direction(a1, "blk.0.attn_output.weight")
+        d4, _ = adapter_direction(a4, "blk.5.attn_output.weight")
+        b0, _ = adapter_direction(band, "blk.0.attn_output.weight")
+        b1, _ = adapter_direction(band, "blk.1.attn_output.weight")
+        b2, _ = adapter_direction(band, "blk.2.attn_output.weight")
+        b4, _ = adapter_direction(band, "blk.4.attn_output.weight")
+        b5, _ = adapter_direction(band, "blk.5.attn_output.weight")
+        self.assertAlmostEqual(dot(b0, d1), 1.0, places=4)
+        self.assertAlmostEqual(dot(b1, d1), 1.0, places=4)
+        self.assertAlmostEqual(dot(b4, d4), 1.0, places=4)
+        self.assertAlmostEqual(dot(b5, d4), 1.0, places=4)
+        mid = unit([(2 / 3) * x + (1 / 3) * y for x, y in zip(d1, d4)])
+        self.assertAlmostEqual(dot(b2, mid), 1.0, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()

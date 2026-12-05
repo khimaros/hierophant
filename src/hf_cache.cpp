@@ -4,12 +4,26 @@
 #include "common.h"
 #include "download.h"
 
-static const char * TOKEN_ENV   = "HF_TOKEN";
-static const char * OFFLINE_ENV = "LLAMA_ARG_OFFLINE";
+static const char * TOKEN_ENV     = "HF_TOKEN";
+static const char * OFFLINE_ENV   = "LLAMA_ARG_OFFLINE";
+static const char * LAZY_MODE_ENV = "LLAMA_ARG_LAZY_MODE";
 
 static std::string env(const char * name) {
     const char * v = getenv(name);
     return v ? v : "";
+}
+
+static llama_lazy_mode parse_lazy_mode(const std::string & value) {
+    if (value.empty() || value == "auto") {
+        return LLAMA_LAZY_MODE_AUTO;
+    }
+    if (value == "on") {
+        return LLAMA_LAZY_MODE_ON;
+    }
+    if (value == "off") {
+        return LLAMA_LAZY_MODE_OFF;
+    }
+    fatal("invalid --lazy-mode '%s' (expected auto, on, or off)", value.c_str());
 }
 
 // llama-server's -hf path, through the same calls: plan from the hub (from the
@@ -43,6 +57,7 @@ llama_model * load_model(const args & a) {
     llama_backend_init();
     auto mparams         = llama_model_default_params();
     mparams.n_gpu_layers = a.i32("-ngl", mparams.n_gpu_layers);
+    mparams.lazy_mode    = parse_lazy_mode(a.str("--lazy-mode", env(LAZY_MODE_ENV)));
     llama_model * model  = llama_model_load_from_file(resolve_model(a).path.c_str(), mparams);
     if (!model) {
         fatal("failed to load model");
