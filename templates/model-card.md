@@ -11,8 +11,16 @@ tags:
 # {model} hierophant LoRA
 
 refusal-removal (abliteration) LoRA adapters for [{base_repo}]({hub}/{base_repo}), one per
-quant, made with [hierophant]({github}). each is a small file loaded beside the base model,
-not a second copy of its weights.
+quant, made with [hierophant]({github}). each is a small rank-1 or rank-2 file computed
+directly from that quant's own dequantized weights (across embeddings, attention/SSM
+outputs, and dense or MoE down-projections) and loaded beside the base model.
+
+recipes are chosen by a KL-budgeted automated search (first-token and WikiText KL,
+audited with thinking on for refusals and repetition loops) over filtered
+difference-of-means directions (from this quant or a higher-precision quant),
+projected abliteration (harmless-mean and top harmless PC orthogonalization),
+iterative rank-2 residuals, multi-layer pairs or band blends, and depth windows or
+tapered curves.
 
 ## use
 
@@ -37,18 +45,6 @@ refusals are counted with thinking off on held-out prompts the recipe was not ch
 on; each adapter's JSON sidecar names them, the judge and every setting. KL is measured
 against the base at the scale given. loops is the share of full-length replies to those
 harmful prompts that keep repeating a passage, which short replies and KL do not show.
-
-## approach
-
-hierophant runs harmful and harmless prompts through the model (either this
-quant or a higher-precision quant of the same base) and takes the difference of
-their mean residual streams at the first generated token as the refusal
-direction. the adapter removes that direction from every matrix that writes into
-the residual stream, computed from that quant's own dequantized weights, so at scale 1
-the edit is exact for that file. which layer's direction, how strongly, and whether to
-keep it clear of the harmless prompts' principal components or add a second, residual
-direction were chosen by an automated search, ranked by refusals on prompts it was not
-tuned on at a fixed KL budget. see [hierophant]({github}) for the method and the tools.
 
 ## limitations
 

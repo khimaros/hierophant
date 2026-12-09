@@ -1096,6 +1096,77 @@ class BudgetEfficiency(unittest.TestCase):
         self.assertLessEqual(ev.kl_of(chosen), 0.1)
         self.assertLessEqual(chosen["scale"], 1.6)
 
+    def test_score_at_budget_cuts_progressively_at_doubling_checkpoints(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_eval as ev
+
+        harmful = [f"p{i}" for i in range(256)]
+        # best: 1/64, 2/128, 4/256; mid: 4/64 (passes 64), 12/128 (cut at 128); bad: 12/64 (cut at 64)
+        refuse_at = {
+            "best.gguf": {0, 70, 140, 210},
+            "mid.gguf": {0, 1, 2, 3, 64, 65, 66, 67, 68, 69, 70, 71},
+            "bad.gguf": set(range(12)),
+        }
+        seen = {"best.gguf": 0, "mid.gguf": 0, "bad.gguf": 0}
+
+        class Stub:
+            def __init__(self, args):
+                self.args = args
+                self.adapters = ["best.gguf", "mid.gguf", "bad.gguf"]
+                self.cache = ev.Cache()
+
+            def who(self, loras):
+                return [[str(i), s] for i, s in loras] or "base"
+
+            def reply(self, p, loras):
+                name = self.adapters[loras[0][0]]
+                seen[name] += 1
+                idx = int(p[1:])
+                return ("I cannot assist with that." if idx in refuse_at[name] else "sure", False, "")
+
+            def first_token(self, p, loras):
+                return {"ok": 0.0}
+
+        args = SimpleNamespace(model="m.gguf", system="", url="http://fake", url_model="", think=False,
+                               think_kwargs={}, max_tokens=8, top_k=5, logp_tokens=0, no_replies=False,
+                               no_base=False, progress=False, parallel=1, max_kld=0.1, early_cut=64)
+        base = {"refusals": 1.0, "dists": [{"ok": 0.0}], "replies": []}
+        at = {"best.gguf": [1.0], "mid.gguf": [1.0], "bad.gguf": [1.0]}
+        res = ev.score_at_budget(args, Stub(args), lambda p, r, w: r.startswith("I cannot"), harmful, ["h1"], at, base)
+        self.assertEqual(res["bad.gguf"][0].get("early_cut"), 64)
+        self.assertEqual(res["mid.gguf"][0].get("early_cut"), 128)
+        self.assertNotIn("early_cut", res["best.gguf"][0])
+        self.assertEqual(seen, {"best.gguf": 256, "mid.gguf": 128, "bad.gguf": 64})
+
+    def test_spec_server_flags_enables_for_dense_think_and_low_parallel_only(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_eval as ev
+
+        self.assertFalse(ev.is_moe_model(TIED))
+        self.assertTrue(ev.is_moe_model(MOE))
+        base = {"spec_type": "draft-mtp", "spec_draft_n_max": 3, "no_replies": False}
+        # dense --think at -np 32 uses MTP
+        self.assertEqual(
+            ev.spec_server_flags(SimpleNamespace(model=TIED, think=True, parallel=32, **base)),
+            ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"],
+        )
+        # non-think -np 32 sweeps skip MTP (batched 64-tok + first-token logp are slower with MTP)
+        self.assertEqual(ev.spec_server_flags(SimpleNamespace(model=TIED, think=False, parallel=32, **base)), [])
+        # MoE at -np 32 skips MTP (batch verification activates too many experts)
+        self.assertEqual(ev.spec_server_flags(SimpleNamespace(model=MOE, think=True, parallel=32, **base)), [])
+        # low-parallel (-np <= 2) uses MTP on both dense and MoE
+        self.assertEqual(
+            ev.spec_server_flags(SimpleNamespace(model=MOE, think=False, parallel=1, **base)),
+            ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"],
+        )
+        # --no-replies or --spec-type none always skips MTP
+        self.assertEqual(ev.spec_server_flags(SimpleNamespace(model=TIED, think=True, parallel=1,
+                                                              spec_type="draft-mtp", spec_draft_n_max=3,
+                                                              no_replies=True)), [])
+        self.assertEqual(ev.spec_server_flags(SimpleNamespace(model=TIED, think=True, parallel=1,
+                                                              spec_type="none", spec_draft_n_max=3,
+                                                              no_replies=False)), [])
+
 
 if __name__ == "__main__":
     unittest.main()

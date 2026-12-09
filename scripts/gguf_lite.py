@@ -10,6 +10,51 @@ SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "
 KV_STRING, KV_ARRAY = 8, 9
 
 
+def _read_exact(f, n):
+    data = f.read(n)
+    if len(data) != n:
+        raise ValueError("unexpected EOF in gguf header")
+    return data
+
+
+def _read_val(f, t, keep=True):
+    if t == KV_STRING:
+        (n,) = struct.unpack("<Q", _read_exact(f, 8))
+        if keep:
+            return _read_exact(f, n).decode()
+        f.seek(n, 1)
+        return None
+    if t == KV_ARRAY:
+        et, n = struct.unpack("<IQ", _read_exact(f, 12))
+        if not keep and et in SCALARS:
+            f.seek(n * struct.calcsize("<" + SCALARS[et]), 1)
+            return None
+        vals = [_read_val(f, et, keep) for _ in range(n)]
+        return vals if keep else None
+    size = struct.calcsize("<" + SCALARS[t])
+    if keep:
+        return struct.unpack("<" + SCALARS[t], _read_exact(f, size))[0]
+    f.seek(size, 1)
+    return None
+
+
+def read_kv(path, match=None):
+    """stream only the gguf kv header (optionally filtering keys by match(key)) without reading tensor data."""
+    with open(path, "rb") as f:
+        if _read_exact(f, 4) != MAGIC:
+            raise ValueError(f"{path} is not a gguf file")
+        _, _, n_kv = struct.unpack("<IQQ", _read_exact(f, 20))
+        out = {}
+        for _ in range(n_kv):
+            key = _read_val(f, KV_STRING, True)
+            (t,) = struct.unpack("<I", _read_exact(f, 4))
+            keep = match is None or match(key)
+            val = _read_val(f, t, keep)
+            if keep:
+                out[key] = val
+        return out
+
+
 class Reader:
     def __init__(self, path):
         with open(path, "rb") as f:

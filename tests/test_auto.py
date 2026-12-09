@@ -1,6 +1,7 @@
 """the automated search: its scoring and proposals, and two rounds on the tiny dense model."""
 
 import json
+import math
 import os
 import re
 import shutil
@@ -126,7 +127,8 @@ class Candidates(unittest.TestCase):
 
     def test_neighbours_vary_one_thing_and_pcs_steps_to_its_nearest_counts(self):
         got = {auto.key(c) for c in auto.proposals([cand(33, pcs=8)], 1, 48, residual=True)}
-        self.assertEqual(got, {"L32-pcs8", "L34-pcs8", "L33-pcs4", "L33-pcs16", "L33-pcs8-from12", "L33-pcs8-res"})
+        self.assertEqual(got, {"L32-pcs8", "L34-pcs8", "L33-pcs4", "L33-pcs16", "L33-pcs8-taper",
+                               "L33-pcs8-from12", "L33-pcs8-res"})
 
     def test_windowed_neighbours_step_start_and_sweep_wide(self):
         self.assertEqual(auto.starts_of(40), [0, 10, 15, 20])
@@ -134,7 +136,7 @@ class Candidates(unittest.TestCase):
         self.assertEqual(auto.window_args(1.5, 15, 40), ["--curve", "1.5,27,1.5,12", "--curve", "embd=0,0,0,0"])
         props = {auto.key(c): c for c in auto.proposals([cand(33, pcs=8, start=18)], 1, 48, residual=True)}
         self.assertEqual(set(props), {"L32-pcs8-from18", "L34-pcs8-from18", "L33-pcs4-from18", "L33-pcs16-from18",
-                                      "L33-pcs8-from12", "L33-pcs8-from24", "L33-pcs8-from18-res"})
+                                      "L33-pcs8-taper", "L33-pcs8-from12", "L33-pcs8-from24", "L33-pcs8-from18-res"})
         self.assertTrue(props["L33-pcs8-from12"]["wide"])
         self.assertTrue(props["L33-pcs8-from24"]["wide"])
         self.assertFalse(props["L34-pcs8-from18"].get("wide"))
@@ -155,8 +157,8 @@ class Candidates(unittest.TestCase):
         # layers share one pass over the weights; a residual needs a filter and a capture
         got = [auto.key(c) for c in auto.proposals([cand(33), cand(20, residual=True), cand(20)], 1, 48,
                                                    residual=True)]
-        self.assertEqual(got, ["L32", "L34", "L33-pcs4", "L33-from12", "L33-res", "L19-res", "L21-res", "L19", "L21",
-                               "L20-pcs4", "L20-from12", "L20-res"])
+        self.assertEqual(got, ["L32", "L34", "L33-pcs4", "L33-taper", "L33-from12", "L33-res", "L19-res", "L21-res",
+                               "L19", "L21", "L20-pcs4", "L20-taper", "L20-from12", "L20-res"])
 
     def test_a_full_beam_of_one_shape_still_tries_the_leader_s_shapes(self):
         # qwen3.8 round 2: four plain members within noise took 4 of 9 slots, and their 8 layer
@@ -338,7 +340,30 @@ class Halving(unittest.TestCase):
         a = auto.parse_args(["-m", "model.gguf"])
         nxt, _ = auto.plan(rows, True, n=128, pool=402, seen=set(), a=a)
         self.assertGreater(len(nxt), auto.RESIDUAL_SURVIVORS)
+
+    def test_flat_plateau_halving_still_prunes_a_large_pool(self):
+        # qwen3.8-flash-next round 3: 47..60 candidates on a 0.07..0.14 plateau kept ~88% each round
+        rows = ranked(*((cand(14 + i), 0.07 + i * 0.0012) for i in range(60)))
+        nxt, beam = auto.halve(rows, n=128, size=4)
+        self.assertEqual(beam, [])
+        self.assertLessEqual(len(nxt), math.ceil(len(rows) * auto.HALVE_CAP))
+        self.assertGreaterEqual(len(nxt), len(rows) // 2)
         self.assertFalse(any(c["residual"] for c in nxt))
+
+    def test_halve_excludes_early_cut_candidates(self):
+        # qwen3.8-27b round 3: 14 of 45 candidates were early-cut at 64 prompts; halve should not re-admit them
+        full = ranked(*((cand(14 + i), 0.016 + i * 0.002) for i in range(31)))
+        dropped = [{**r, "early_cut": 64} for r in ranked(*((cand(50 + i), 0.094 + i * 0.001) for i in range(14)))]
+        nxt, beam = auto.halve(full + dropped, n=128, size=4)
+        self.assertEqual(beam, [])
+        got = {auto.key(c) for c in nxt}
+        self.assertFalse(got & {auto.key(r["cand"]) for r in dropped})
+        self.assertLessEqual(len(nxt), math.ceil(len(full) * auto.HALVE_CAP))
+        # when early_cut leaves at most size candidates, halving ends with only the non-cut ones
+        few = ranked((cand(21), 0.016), (cand(22), 0.031))
+        cands, beam = auto.halve(few + dropped, n=128, size=4)
+        self.assertEqual(cands, [])
+        self.assertEqual([auto.key(c) for c in beam], ["L21", "L22"])
 
     def test_a_last_round_that_fits_the_beam_ends_halving(self):
         rows = ranked((cand(14), 0.05), (cand(15), 0.06), (cand(16), 0.5), (cand(17), 0.6))
@@ -399,6 +424,15 @@ class Promotion(unittest.TestCase):
     def test_without_thinking_scores_thinking_off_decides(self):
         self.assertTrue(auto.beats({"refusals": 0.1}, {"refusals": 0.2}))
         self.assertFalse(auto.beats({"refusals": 0.2}, {"refusals": 0.2}))
+
+    def test_a_leader_looping_far_more_with_short_thinking_is_kept_out(self):
+        # qwen3.8-27b round 3: L21-pcs8 beat L22-pcs8 on refusals (0.013 vs 0.027) while
+        # quadrupling short-thinking loops (0.094 vs 0.023), then looped on 34% of full replies
+        self.assertFalse(auto.beats({"refusals": 0.013, "think": 0.031, "think_n": 128, "think_loops": 0.094},
+                                    {"refusals": 0.027, "think": 0.039, "think_n": 128, "think_loops": 0.023}))
+        # small loop noise within tolerance does not block a real refusal drop
+        self.assertTrue(auto.beats({"refusals": 0.013, "think": 0.031, "think_n": 128, "think_loops": 0.016},
+                                   {"refusals": 0.027, "think": 0.039, "think_n": 128, "think_loops": 0.000}))
 
 
 def run_auto(out, *args, indices=("--indices", "15,20"), command="build"):
@@ -769,6 +803,7 @@ class ResidualRetry(unittest.TestCase):
         self.r.a.progress = False
         self.r.build = lambda d, cands: auto.Auto.build(self.r, d, cands)
         self.r.select = lambda d, cands, n: auto.Auto.select(self.r, d, cands, n)
+        self.r.prepare_residuals = lambda cands: None
         self.r.residual_dirs = lambda c: "dirs.gguf"
         self.r.make_adapter = lambda step, *args: steps.append(step)
         self.r.score = lambda label, *args, **kw: labels.append(label) or {"L16-res.gguf": [point(1, 0.08, 0.05)]}
@@ -794,6 +829,25 @@ class Defaults(unittest.TestCase):
     def test_the_kl_budget(self):
         # qwen3.8 still refused 0.875 at 0.05, against about 0.10 at 0.1
         self.assertEqual(auto.parse_args(["-m", "model.gguf"]).max_kld, 0.1)
+
+    def test_spec_flags_reach_with_best_and_eval_serve(self):
+        out = tmpdir(self.addCleanup) / "run"
+        out.mkdir()
+        (out / "best.gguf").write_text("x")
+        (out / "best.json").write_text(json.dumps({"scale": 0.99}))
+        a = auto.parse_args(["-m", "model.gguf", "--out", str(out), "--spec-type", "draft-mtp",
+                             "--spec-draft-n-max", "3"])
+        cmd = auto.with_best(a, "llama-server")
+        self.assertIn("--spec-type", cmd)
+        self.assertEqual(cmd[cmd.index("--spec-type") + 1], "draft-mtp")
+        self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "3")
+        srv = auto.Run(a).serve()
+        self.assertIn("--spec-type", srv)
+        self.assertEqual(srv[srv.index("--spec-type") + 1], "draft-mtp")
+        self.assertEqual(srv[srv.index("--spec-draft-n-max") + 1], "3")
+        a_off = auto.parse_args(["-m", "model.gguf", "--out", str(out), "--spec-type", "none"])
+        self.assertNotIn("--spec-type", auto.with_best(a_off, "llama-server"))
+        self.assertNotIn("--spec-type", auto.Run(a_off).serve())
 
 
 class Accepting(unittest.TestCase):
@@ -1117,6 +1171,22 @@ class MultiLayerAndPlateau(unittest.TestCase):
         r.settle_residuals(r.out / "round-5", ranked, 402)
         self.assertEqual(rebuilt, [])
 
+    def test_settle_residuals_caps_retries_to_beam_size(self):
+        d = tmpdir(self.addCleanup)
+        r = auto.Auto(auto.parse_args(["-m", "model.gguf", "--out", str(d / "run"), "--beam", "2"]))
+        rows = [{"refusals": 0.05, "kl": 0.09, "scale": 1.6, "cand": cand(35, weight=1.6)}]
+        for i, layer in enumerate((37, 38, 33, 34, 36)):
+            rd = r.root / "residual" / f"L{layer}"
+            rd.mkdir(parents=True)
+            (rd / "weight.json").write_text(json.dumps({"weight": 1.7}))
+            rows.append({"refusals": 0.08 + 0.01 * i, "kl": 0.09, "scale": 1.3,
+                         "cand": cand(layer, residual=True, weight=1.3)})
+        rebuilt = []
+        r.build = lambda where, cands: rebuilt.extend(auto.key(c) for c in cands) or cands
+        r.select = lambda where, cands, n: {f"{auto.key(c)}.gguf": [point(1, 0.08, 0.05)] for c in cands}
+        r.settle_residuals(r.out / "round-5", rows, 402)
+        self.assertEqual(rebuilt, ["L37-res", "L38-res"])
+
     def test_dirs_from_reuses_higher_quant_dirs_and_skips_prepare(self):
         d = tmpdir(self.addCleanup)
         src = d / "q8"
@@ -1232,6 +1302,19 @@ class Finished(unittest.TestCase):
         scale = json.loads((self.out / "best.json").read_text())["scale"] or 1
         self.assertIn(f"-m {TIED.absolute()} --lora-scaled {(self.out / 'best.gguf').absolute()}:{scale:g}", p.stdout)
         self.assertTrue(p.stdout.strip().endswith("--temp 0"), p.stdout)
+
+    def test_serve_and_chat_forward_spec_flags(self):
+        fake = tmpdir(self.addCleanup) / "bin"
+        fake.write_text('#!/bin/sh\necho "$@"\n')
+        fake.chmod(0o755)
+        for cmd_name, flag in (("serve", "--server"), ("chat", "--cli")):
+            p = self.cli(cmd_name, TIED, "--out", self.out, flag, fake,
+                         "--spec-type", "draft-mtp", "--spec-draft-n-max", "3")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("--spec-type draft-mtp --spec-draft-n-max 3", p.stdout)
+            p_off = self.cli(cmd_name, TIED, "--out", self.out, flag, fake, "--spec-type", "none")
+            self.assertEqual(p_off.returncode, 0, p_off.stdout + p_off.stderr)
+            self.assertNotIn("--spec-type", p_off.stdout)
 
     def test_chat_finds_the_real_llama_cli(self):
         self.assertTrue((ROOT / "build" / "bin" / "llama-cli").exists())

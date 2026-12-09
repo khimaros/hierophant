@@ -11,6 +11,10 @@ min_p = 0
 presence_penalty = 0
 repeat_penalty = 1
 
+[spec]
+type = "draft-mtp"
+draft_n_max = 2
+
 [quant.UD-Q3_K_XL]
 file = "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"
 sha256 = "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967"

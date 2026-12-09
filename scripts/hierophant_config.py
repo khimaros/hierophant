@@ -34,6 +34,10 @@ SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "
 SAMPLING_CLI = {"temperature": "--temp", "top_p": "--top-p", "top_k": "--top-k", "min_p": "--min-p",
                 "presence_penalty": "--presence-penalty", "repeat_penalty": "--repeat-penalty"}
 CLI_TO_SAMPLING = {v: k for k, v in SAMPLING_CLI.items()}
+# [spec] keys a model's config may set for speculative decoding (e.g. draft-mtp)
+SPEC_KEYS = ("type", "draft_n_max")
+SPEC_CLI = {"type": "--spec-type", "draft_n_max": "--spec-draft-n-max"}
+CLI_TO_SPEC = {v: k for k, v in SPEC_CLI.items()}
 
 
 class ConfigError(Exception):
@@ -141,6 +145,30 @@ def sampling_flags(config):
 def cli_sampling_flags(sample):
     """llama-server / llama-cli flags for a sampling dict."""
     return [x for k in SAMPLING_KEYS if k in sample for x in (SAMPLING_CLI[k], f"{sample[k]:g}")]
+
+
+def spec_of(config):
+    """validated [spec] table from a model's config, or {}."""
+    s = (config or {}).get("spec", {})
+    unknown = sorted(set(s) - set(SPEC_KEYS))
+    if unknown:
+        raise ConfigError(f"unknown [spec] keys: {', '.join(unknown)}")
+    return dict(s)
+
+
+def cli_spec_flags(spec):
+    """llama-server / llama-cli flags for a spec dict."""
+    if not spec or not spec.get("type") or spec["type"] == "none":
+        return []
+    out = [SPEC_CLI["type"], str(spec["type"])]
+    if spec.get("draft_n_max"):
+        out += [SPEC_CLI["draft_n_max"], str(int(spec["draft_n_max"]))]
+    return out
+
+
+def spec_flags(config):
+    """--spec-type / --spec-draft-n-max flags from a model's [spec] table, or []."""
+    return cli_spec_flags(spec_of(config))
 
 
 def curve_weight(curve):
@@ -309,14 +337,18 @@ def aimbot_row(repo, aimbot="aimbot"):
     if not exe:
         return None
     name = GGUF_SUFFIX.sub("", repo.rpartition("/")[2])
-    try:
-        p = subprocess.run([exe, "--all", "--grep", name.replace("-", " "), "--columns", "license", "--json"],
-                           capture_output=True, text=True, check=False, timeout=AIMBOT_TIMEOUT)
-        rows = json.loads(p.stdout).get("rows", []) if p.returncode == 0 else []
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    return next((r for r in rows if (r.get("rung") or {}).get("repo", "").lower() == repo.lower()), None) or \
-        next((r for r in rows if r.get("repo", "").rpartition("/")[2].lower() == name.lower()), None)
+    for query in dict.fromkeys((name, name.replace("-", " "))):
+        try:
+            p = subprocess.run([exe, "--all", "--grep", query, "--columns", "license", "--json"],
+                               capture_output=True, text=True, check=False, timeout=AIMBOT_TIMEOUT)
+            rows = json.loads(p.stdout).get("rows", []) if p.returncode == 0 else []
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        row = (next((r for r in rows if (r.get("rung") or {}).get("repo", "").lower() == repo.lower()), None)
+               or next((r for r in rows if r.get("repo", "").rpartition("/")[2].lower() == name.lower()), None))
+        if row:
+            return row
+    return None
 
 
 def aimbot_license(repo, aimbot="aimbot"):
@@ -326,20 +358,26 @@ def aimbot_license(repo, aimbot="aimbot"):
     return val, "restricted" in text.lower()
 
 
-def aimbot_sampling(repo, profile="thinking", aimbot="aimbot"):
-    """sampling dict from aimbot argv --profile for repo (thinking, else instruct), or {}."""
+def aimbot_argv(repo, profile="thinking", aimbot="aimbot"):
+    """yield shlex token lists from aimbot argv --profile (profile, then instruct)."""
     exe, row = aimbot_exe(aimbot), aimbot_row(repo, aimbot)
     model = (row or {}).get("repo")
     if not exe or not model:
-        return {}
+        return
     for prof in dict.fromkeys((profile, "instruct")):
         try:
             p = subprocess.run([exe, "argv", model, "--profile", prof, "--json"],
                                capture_output=True, text=True, check=False, timeout=AIMBOT_TIMEOUT)
             text = json.loads(p.stdout).get("text", "") if p.returncode == 0 else ""
         except (OSError, ValueError, subprocess.SubprocessError):
-            return {}
-        tokens = [t for t in shlex.split(text.replace("\\\n", " "))]
+            return
+        if text:
+            yield shlex.split(text.replace("\\\n", " "))
+
+
+def aimbot_sampling(repo, profile="thinking", aimbot="aimbot"):
+    """sampling dict from aimbot argv --profile for repo (thinking, else instruct), or {}."""
+    for tokens in aimbot_argv(repo, profile, aimbot):
         out = {}
         for i, tok in enumerate(tokens[:-1]):
             if tok in CLI_TO_SAMPLING:
@@ -351,8 +389,21 @@ def aimbot_sampling(repo, profile="thinking", aimbot="aimbot"):
     return {}
 
 
+def aimbot_spec(repo, profile="thinking", aimbot="aimbot"):
+    """spec dict from aimbot argv --profile for repo (thinking, else instruct), or {}."""
+    for tokens in aimbot_argv(repo, profile, aimbot):
+        out = {}
+        for i, tok in enumerate(tokens[:-1]):
+            if tok in CLI_TO_SPEC:
+                k = CLI_TO_SPEC[tok]
+                out[k] = int(tokens[i + 1]) if k == "draft_n_max" else tokens[i + 1]
+        if out.get("type") and out["type"] != "none":
+            return out
+    return {}
+
+
 def new_config(repo):
-    """a config knowing its repo, with license and [sampling] from aimbot when available."""
+    """a config knowing its repo, with license, [sampling], and [spec] from aimbot when available."""
     name = GGUF_SUFFIX.sub("", repo.rpartition("/")[2])
     lic, restricted = aimbot_license(repo)
     comment = " # restricted in aimbot's registry: read its terms before publishing" if restricted else \
@@ -362,6 +413,12 @@ def new_config(repo):
     if sample:
         body = "\n".join(f"{k} = {sample[k]:g}" for k in SAMPLING_KEYS if k in sample)
         text += f"\n[sampling]\n{body}\n"
+    spec = aimbot_spec(repo)
+    if spec:
+        lines = [f'type = "{spec["type"]}"']
+        if "draft_n_max" in spec:
+            lines.append(f"draft_n_max = {spec['draft_n_max']}")
+        text += "\n[spec]\n" + "\n".join(lines) + "\n"
     return text
 
 

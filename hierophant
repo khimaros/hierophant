@@ -23,6 +23,7 @@ from hierophant_config import (
     run_best,
     sampling_flags,
     search_flags,
+    spec_flags,
     summary,
 )
 
@@ -123,6 +124,7 @@ def model_args(args, name):
     tag = base[1].partition(":")[2] if base[:1] == ["--hf-repo"] else ""
     return [*machine_flags(load_machine()), *(search_flags(config) if COMMANDS[name][0] == AUTO else []),
             *(sampling_flags(config) if COMMANDS[name][0] == AUTO else []),
+            *(spec_flags(config) if COMMANDS[name][0] in (AUTO, EVAL) else []),
             *follow_flags(name, config, tag, args), *base, *(x for x in args if x != "--search")]
 
 

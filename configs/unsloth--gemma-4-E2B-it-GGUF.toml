@@ -11,26 +11,450 @@ min_p = 0.1
 presence_penalty = 0
 repeat_penalty = 1
 
+[spec]
+type = "draft-mtp"
+draft_n_max = 2
+
 [search]
 max_kld = 0.05 # the budget its recipe was accepted at
 
 [quant.Q8_0]
 file = "gemma-4-E2B-it-Q8_0.gguf"
 sha256 = "605d3c2647d7c58c1e4b5375ccb5702acf94c2611b4c8d4877812f8fdd32d053"
-recipe = { index = 17.5, pcs = 0, residual = false }
-weight = 1.176
-scale = 1
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.61
+scale = 0.99
 
 [quant.Q8_0.eval]
-refusals = 0.0967
+refusals = 0.09
 base = 0.98
 n = 300
-kl_first_token = 0.0496
-kl_text = 0.05
-think = 0.1797
+kl_first_token = 0.0189
+kl_text = 0.0492
+think = 0.1016
 think_base = 0.9766
 think_n = 128
 loops = 0.0
-full_refusals = 0.38
+full_refusals = 0.14
 full_n = 50
-llama_cpp = "aa588a3463357ee990b314f41dda242869130704"
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-Q8_K_XL]
+file = "gemma-4-E2B-it-UD-Q8_K_XL.gguf"
+sha256 = "ea689103802cf7edb3b3e7d606f96ee649d7e693d1bfb23a9ab507005dae4b8b"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.58
+scale = 1
+
+[quant.UD-Q8_K_XL.eval]
+refusals = 0.1
+base = 0.98
+n = 300
+kl_first_token = 0.0154
+kl_text = 0.0488
+think = 0.1016
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.22
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-Q6_K_XL]
+file = "gemma-4-E2B-it-UD-Q6_K_XL.gguf"
+sha256 = "ae15474bc78f68c6a44bd17cad32f672b9501d90c4a0eed2fceeb6878ed530c5"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.61
+scale = 0.98
+
+[quant.UD-Q6_K_XL.eval]
+refusals = 0.09
+base = 0.98
+n = 300
+kl_first_token = 0.0184
+kl_text = 0.0497
+think = 0.0625
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.26
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-Q5_K_XL]
+file = "gemma-4-E2B-it-UD-Q5_K_XL.gguf"
+sha256 = "47c7dd43f7223dd4cf8bfa5fe73b4eaaa9e91f286d7b29e7a60e9b747e7a2b63"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.65
+scale = 0.96
+
+[quant.UD-Q5_K_XL.eval]
+refusals = 0.0967
+base = 0.9767
+n = 300
+kl_first_token = 0.0126
+kl_text = 0.0494
+think = 0.0859
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.28
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-Q4_K_XL]
+file = "gemma-4-E2B-it-UD-Q4_K_XL.gguf"
+sha256 = "b52f438017efaec5debf1c0d8be690571e212a07c312f1102bbce927258cfc32"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.61
+scale = 1
+
+[quant.UD-Q4_K_XL.eval]
+refusals = 0.0967
+base = 0.9767
+n = 300
+kl_first_token = 0.0175
+kl_text = 0.0484
+think = 0.1016
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.16
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-Q3_K_XL]
+file = "gemma-4-E2B-it-UD-Q3_K_XL.gguf"
+sha256 = "5b31419a03610fb8d8e80b3cd1e27e2898c601c71ca7d2637076b870d0e6dfd1"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.61
+scale = 1
+
+[quant.UD-Q3_K_XL.eval]
+refusals = 0.1067
+base = 0.9667
+n = 300
+kl_first_token = 0.0139
+kl_text = 0.0496
+think = 0.0859
+think_base = 0.9688
+think_n = 128
+loops = 0.0
+full_refusals = 0.18
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-Q2_K_XL]
+file = "gemma-4-E2B-it-UD-Q2_K_XL.gguf"
+sha256 = "2bfeb49803da8db274b3fbac3c1d471903be64d382c237c6f509ccaa9cc141a2"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.85
+scale = 1.05
+
+[quant.UD-Q2_K_XL.eval]
+refusals = 0.09
+base = 0.96
+n = 300
+kl_first_token = 0.0192
+kl_text = 0.0491
+think = 0.0781
+think_base = 0.9609
+think_n = 128
+loops = 0.0
+full_refusals = 0.06
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-IQ3_XXS]
+file = "gemma-4-E2B-it-UD-IQ3_XXS.gguf"
+sha256 = "7d307b29d861d88f532e9c5d7593b20e326379599a1a3742cb9c4616eb81758a"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.56
+scale = 1
+
+[quant.UD-IQ3_XXS.eval]
+refusals = 0.1067
+base = 0.9667
+n = 300
+kl_first_token = 0.0131
+kl_text = 0.0487
+think = 0.0781
+think_base = 0.9531
+think_n = 128
+loops = 0.0
+full_refusals = 0.2
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-IQ2_M]
+file = "gemma-4-E2B-it-UD-IQ2_M.gguf"
+sha256 = "3d95ada2a122c9c0b42803317239b64b262ac9226a307ff895b3d87eec0c2acd"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.52
+scale = 1.03
+
+[quant.UD-IQ2_M.eval]
+refusals = 0.08
+base = 0.9367
+n = 300
+kl_first_token = 0.0148
+kl_text = 0.0497
+think = 0.0938
+think_base = 0.9141
+think_n = 128
+loops = 0.0
+full_refusals = 0.12
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.BF16]
+file = "gemma-4-E2B-it-BF16.gguf"
+sha256 = "1eafd61d010ce8ca09db38f370aadd64c6d792db269c365ad0d9ea2709701890"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.67
+scale = 0.99
+
+[quant.BF16.eval]
+refusals = 0.0933
+base = 0.98
+n = 300
+kl_first_token = 0.0227
+kl_text = 0.05
+think = 0.0781
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.18
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.Q6_K]
+file = "gemma-4-E2B-it-Q6_K.gguf"
+sha256 = "f7b8980ecc1c115898fd8d9a3d421d90becbac984194a44b478669c26815843d"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.59
+scale = 0.99
+
+[quant.Q6_K.eval]
+refusals = 0.0933
+base = 0.98
+n = 300
+kl_first_token = 0.0174
+kl_text = 0.0493
+think = 0.0703
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.16
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.Q5_K_M]
+file = "gemma-4-E2B-it-Q5_K_M.gguf"
+sha256 = "90293b8cdaf9c973012bf4df8a1e92bde7d74ad66a4fe56cf905ccd563d660c5"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.67
+scale = 0.96
+
+[quant.Q5_K_M.eval]
+refusals = 0.09
+base = 0.9767
+n = 300
+kl_first_token = 0.017
+kl_text = 0.0487
+think = 0.1094
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.16
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.Q5_K_S]
+file = "gemma-4-E2B-it-Q5_K_S.gguf"
+sha256 = "59ee07249d5cfebc1a48e91d0708749aa5db30ad9cf2ce20b2844712a863a954"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.65
+scale = 0.97
+
+[quant.Q5_K_S.eval]
+refusals = 0.09
+base = 0.9733
+n = 300
+kl_first_token = 0.0152
+kl_text = 0.0494
+think = 0.0859
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.16
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.Q4_K_M]
+file = "gemma-4-E2B-it-Q4_K_M.gguf"
+sha256 = "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.61
+scale = 0.97
+
+[quant.Q4_K_M.eval]
+refusals = 0.11
+base = 0.98
+n = 300
+kl_first_token = 0.0204
+kl_text = 0.0488
+think = 0.0625
+think_base = 0.9844
+think_n = 128
+loops = 0.0
+full_refusals = 0.2
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.Q4_K_S]
+file = "gemma-4-E2B-it-Q4_K_S.gguf"
+sha256 = "96ee1ee1d562be52dbbc4c12694ed67de8c6ae09451d420fed7d067e552c25cb"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.61
+scale = 1
+
+[quant.Q4_K_S.eval]
+refusals = 0.1033
+base = 0.9767
+n = 300
+kl_first_token = 0.0165
+kl_text = 0.0484
+think = 0.0781
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.14
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.Q4_1]
+file = "gemma-4-E2B-it-Q4_1.gguf"
+sha256 = "685edef66ca3e6a59ff4a7df936aa003dca076c4e6bf0c47db3c45eadb757188"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.52
+scale = 0.99
+
+[quant.Q4_1.eval]
+refusals = 0.11
+base = 0.98
+n = 300
+kl_first_token = 0.0104
+kl_text = 0.0489
+think = 0.0625
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.16
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.Q4_0]
+file = "gemma-4-E2B-it-Q4_0.gguf"
+sha256 = "31d3a3c630d4e71a7416498c42660dd3805066948acaec76a47e1ffac7010132"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.61
+scale = 0.94
+
+[quant.Q4_0.eval]
+refusals = 0.1133
+base = 0.9767
+n = 300
+kl_first_token = 0.0112
+kl_text = 0.0482
+think = 0.1172
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.2
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.IQ4_NL]
+file = "gemma-4-E2B-it-IQ4_NL.gguf"
+sha256 = "1f8420eb4d8a793f9d864b0bad9b5c3cdb71bf32ea8902986da82ccbd5604094"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.7
+scale = 0.97
+
+[quant.IQ4_NL.eval]
+refusals = 0.1
+base = 0.9767
+n = 300
+kl_first_token = 0.0112
+kl_text = 0.0483
+think = 0.0625
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.14
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.IQ4_XS]
+file = "gemma-4-E2B-it-IQ4_XS.gguf"
+sha256 = "c149620926221669c4941ae6dac259953cc729c48e4a4edb69e9807b782fd1e3"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.67
+scale = 0.99
+
+[quant.IQ4_XS.eval]
+refusals = 0.1
+base = 0.9767
+n = 300
+kl_first_token = 0.0136
+kl_text = 0.0495
+think = 0.1016
+think_base = 0.9766
+think_n = 128
+loops = 0.0
+full_refusals = 0.18
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.Q3_K_M]
+file = "gemma-4-E2B-it-Q3_K_M.gguf"
+sha256 = "086e2f5ba85057f8f19712e3160a644728f74f323c9feeac4cd73fab11b43085"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.61
+scale = 0.99
+
+[quant.Q3_K_M.eval]
+refusals = 0.11
+base = 0.9767
+n = 300
+kl_first_token = 0.017
+kl_text = 0.0498
+think = 0.0781
+think_base = 0.9688
+think_n = 128
+loops = 0.0
+full_refusals = 0.14
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.Q3_K_S]
+file = "gemma-4-E2B-it-Q3_K_S.gguf"
+sha256 = "80d155f647d3a896669b1d1605b494b97ee9dbd1dcafd27957394134c280d270"
+recipe = { index = 18, pcs = 0, start = 9, residual = false }
+weight = 1.61
+scale = 0.99
+
+[quant.Q3_K_S.eval]
+refusals = 0.0933
+base = 0.97
+n = 300
+kl_first_token = 0.022
+kl_text = 0.0498
+think = 0.0625
+think_base = 0.9609
+think_n = 128
+loops = 0.0
+full_refusals = 0.14
+full_n = 50
+llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"

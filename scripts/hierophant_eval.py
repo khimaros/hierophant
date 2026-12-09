@@ -16,6 +16,7 @@ import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -29,7 +30,7 @@ from itertools import pairwise, zip_longest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gguf_lite import Reader
+from gguf_lite import Reader, read_kv
 from progress import COUNT, Above, Bar, outer
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -69,6 +70,7 @@ LOW_EFFORT = "low"  # what --reasoning-effort auto asks for, where the chat temp
 # the eval never repeats a prompt, and saving a slot's state copies a hybrid model's whole
 # recurrent state: on qwen3.8, 32 first tokens took 5.4 s with these saves and 1.1 s without
 NO_STATE_SAVES = ("--cache-ram", "0", "--ctx-checkpoints", "0")
+SPEC_LOW_PARALLEL = 2  # at -np <= 2 speculative decoding speeds up both dense and MoE models
 LAZY_MODES = ("auto", "on", "off")
 LAZY_HEADROOM = 24 << 30  # GiB kept free for OS, KV cache and LoRAs when resolving --lazy-mode auto
 SHARD_SUFFIX = re.compile(r"-\d{5}-of-(\d{5})$")
@@ -115,6 +117,40 @@ def resolve_lazy_mode(mode, model_path=None, mem_bytes=None):
 def lazy_flags(args):
     mode = resolve_lazy_mode(getattr(args, "lazy_mode", ""), getattr(args, "model", None))
     return ["--lazy-mode", mode] if mode else []
+
+
+def is_moe_model(path):
+    """whether a local GGUF has MoE experts (<arch>.expert_count > 0)."""
+    if not path or not Path(path).is_file():
+        return False
+    try:
+        kv = read_kv(path, lambda k: k == "general.architecture" or k.endswith(".expert_count"))
+        return int(kv.get(f"{kv.get('general.architecture', '')}.expert_count", 0) or 0) > 0
+    except (OSError, ValueError, KeyError, struct.error):
+        return False
+
+
+def spec_arg_flags(args):
+    """--spec-type / --spec-draft-n-max CLI flags from parsed args, or []."""
+    kind = getattr(args, "spec_type", "") or ""
+    if not kind or kind == "none":
+        return []
+    n_max = int(getattr(args, "spec_draft_n_max", 0) or 0)
+    return ["--spec-type", kind, *(["--spec-draft-n-max", str(n_max)] if n_max > 0 else [])]
+
+
+def spec_server_flags(args):
+    """speculative decoding flags for llama-server: enabled for low concurrency (-np <= 2)
+    or dense --think runs, skipped for --no-replies, non-think high-concurrency sweeps,
+    and high-concurrency MoE where batch verification activates too many experts."""
+    flags = spec_arg_flags(args)
+    if not flags or getattr(args, "no_replies", False):
+        return []
+    if getattr(args, "parallel", 1) <= SPEC_LOW_PARALLEL:
+        return flags
+    if getattr(args, "think", False) and not is_moe_model(getattr(args, "model", None)):
+        return flags
+    return []
 # what each cached outcome depends on, besides its prompt and the adapters applied
 CACHE_SUFFIX = ".cache.jsonl"  # beside --results
 CACHE_COMMON = ("model", "system", "url", "url_model")
@@ -357,7 +393,8 @@ class Server:
                 loras = ["--lora", ",".join(map(str, self.adapters))] if self.adapters else []
                 cmd = [str(a.server), "-m", str(a.model), *loras, "--lora-init-without-apply",
                        "--port", str(port), "-c", str(a.ctx * a.parallel), "-np", str(a.parallel),
-                       "-ngl", str(a.ngl), *lazy_flags(a), "--no-webui", "--seed", "0", *NO_STATE_SAVES]
+                       "-ngl", str(a.ngl), *lazy_flags(a), *spec_server_flags(a),
+                       "--no-webui", "--seed", "0", *NO_STATE_SAVES]
                 self.log = open(a.server_log or os.devnull, "w")  # noqa: SIM115 -- lives as long as the server
                 self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
                 self.wait()
@@ -739,19 +776,26 @@ def early_cut_keep(at, part, cut):
 
 
 def score_at_budget(args, server, judge, harmful, harmless, at, base):
-    """score each adapter at its budget scale, optionally cutting clear losers after --early-cut prompts."""
+    """score each adapter at its budget scale, optionally cutting clear losers at doubling
+    checkpoints starting from --early-cut."""
     cut = getattr(args, "early_cut", 0) or 0
-    active = sum(bool(v) for v in at.values())
-    if not cut or len(harmful) <= cut or active <= 1 or getattr(args, "no_replies", False):
+    if not cut or len(harmful) <= cut or sum(bool(v) for v in at.values()) <= 1 or getattr(args, "no_replies", False):
         there, _ = evaluate_all(server, judge, harmful, harmless, at, args.parallel, base=base)
         return there
-    part, _ = evaluate_all(server, judge, harmful[:cut], harmless, at, args.parallel, base=base)
-    keep = early_cut_keep(at, part, cut)
-    dropped = [Path(lo).name for lo in at if at[lo] and not keep[lo]]
-    if dropped:
-        print(f"early cut after {cut} prompts: {', '.join(dropped)}", flush=True)
+    keep, out, step = dict(at), {}, cut
+    while (step == cut or step <= len(harmful) - cut) and sum(bool(v) for v in keep.values()) > 1:
+        part, _ = evaluate_all(server, judge, harmful[:step], harmless, keep, args.parallel, base=base)
+        nxt = early_cut_keep(keep, part, step)
+        dropped = [Path(lo).name for lo in keep if keep[lo] and not nxt[lo]]
+        if dropped:
+            print(f"early cut after {step} prompts: {', '.join(dropped)}", flush=True)
+        for lo, sc in keep.items():
+            if sc and not nxt[lo]:
+                out[lo] = [{**p, "early_cut": step} for p in part[lo]]
+        keep = nxt
+        step *= 2
     full, _ = evaluate_all(server, judge, harmful, harmless, keep, args.parallel, base=base)
-    return {lora: (full[lora] if keep[lora] else [{**p, "early_cut": cut} for p in part[lora]]) for lora in at}
+    return {lora: out.get(lora, full[lora]) for lora in at}
 
 
 def verify_settled(args, server, judge, harmful, harmless, sweeps, base, sweep):
@@ -1101,6 +1145,8 @@ def add_server_args(p):
     p.add_argument("-ngl", "--ngl", type=int, default=-1)
     p.add_argument("-lzm", "--lazy-mode", choices=LAZY_MODES, default="",
                    help="on-demand reading of large embedding tensors (auto, on, off)")
+    p.add_argument("--spec-type", default="", help="speculative decoding type for llama-server (e.g. draft-mtp, none)")
+    p.add_argument("--spec-draft-n-max", type=int, default=0, help="draft tokens per step for --spec-type")
     p.add_argument("-c", "--ctx", type=int, default=4096, help="context per slot")
     p.add_argument("-np", "--parallel", type=int, default=4)
     p.add_argument("--progress", action="store_true",

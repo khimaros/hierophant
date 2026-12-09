@@ -362,13 +362,36 @@ class AimbotMetadata(unittest.TestCase):
         exe = d / "aimbot"
         rows = json.dumps({"matched": 1, "rows": [{"repo": "Qwen/Qwen4-35B-A3B",
                                                    "rung": {"repo": "unsloth/Qwen4-35B-A3B-GGUF"}}]})
-        argv = json.dumps({"text": "llama-server --temp 1 --top-p 0.95 --top-k 20 --min-p 0 "
+        argv = json.dumps({"text": "llama-server --spec-type draft-mtp --spec-draft-n-max 2 "
+                                   "--temp 1 --top-p 0.95 --top-k 20 --min-p 0 "
                                    "--presence-penalty 0 --repeat-penalty 1 --jinja"})
         exe.write_text(f"#!/bin/sh\nif [ \"$1\" = argv ]; then printf '%s' '{argv}'; else printf '%s' '{rows}'; fi\n")
         exe.chmod(0o755)
         self.assertEqual(config.aimbot_sampling("unsloth/Qwen4-35B-A3B-GGUF", aimbot=str(exe)),
                          {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
                           "presence_penalty": 0.0, "repeat_penalty": 1.0})
+        self.assertEqual(config.aimbot_spec("unsloth/Qwen4-35B-A3B-GGUF", aimbot=str(exe)),
+                         {"type": "draft-mtp", "draft_n_max": 2})
+
+    def test_spec_flags_validate_and_emit_cli_flags(self):
+        self.assertEqual(config.spec_flags({"spec": {"type": "draft-mtp", "draft_n_max": 3}}),
+                         ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"])
+        self.assertEqual(config.spec_flags({"spec": {"type": "none"}}), [])
+        self.assertEqual(config.spec_flags({}), [])
+        with self.assertRaises(config.ConfigError):
+            config.spec_flags({"spec": {"bad_key": 1}})
+
+    def test_config_command_emits_spec_flags_from_toml(self):
+        d = tmpdir(self.addCleanup)
+        (d / "org--M-GGUF.toml").write_text(
+            '[model]\nname = "M"\nrepo = "org/M-GGUF"\nlicense = "mit"\n\n'
+            '[spec]\ntype = "draft-mtp"\ndraft_n_max = 3\n\n'
+            '[quant.Q8_0]\nfile = "M-Q8_0.gguf"\n'
+        )
+        env = {**os.environ, "HIEROPHANT_CONFIGS": str(d)}
+        p = subprocess.run([str(CLI), "config", "org/M-GGUF"], capture_output=True, text=True, check=False, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("--spec-type draft-mtp --spec-draft-n-max 3", p.stdout)
 
 
 class RankKRecipe(unittest.TestCase):

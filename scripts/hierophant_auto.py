@@ -32,7 +32,9 @@ from hierophant_config import accept as config_accept
 from hierophant_config import (
     accepted_recipe,
     aimbot_sampling,
+    aimbot_spec,
     cli_sampling_flags,
+    cli_spec_flags,
     format_index,
     load_configs,
     parse_recipe,
@@ -62,6 +64,7 @@ FIRST_PROMPTS = 32
 GRID = (0.3, 0.9)  # round 1 tries every layer from and to these fractions of the depth
 FIRST_PCS = "0,8"  # round 1 tries every index with each of these harmless pcs counts
 RESIDUAL_SURVIVORS = 8  # halving adds residuals once this few survive: each needs a capture
+HALVE_CAP = 0.65  # max fraction kept per halving round when > 2 * RESIDUAL_SURVIVORS sit on a flat plateau
 # before a candidate's weight is known. kl grows about as the square of the scale, so two
 # place the budget and next_scale walks to it; each further start costs every candidate a
 # point, and six were most of a round on qwen3.8
@@ -93,6 +96,7 @@ THINK_LIMIT, THINK_MAX_TOKENS = 50, 4096  # the final check, as the model would 
 # promotion also scores both adapters with thinking on, kept short and cheap: a low effort
 # where the template takes it and a reasoning budget, after which the answer is forced
 THINK_PROMPTS, THINK_BUDGET, THINK_EFFORT = 128, 512, "auto"
+LOOP_TOLERANCE = 0.03  # minimum short-thinking loop increase before blocking a promotion
 BUDGET_MESSAGE = "\n\ntime to answer.\n"
 BUILT_SUFFIX = ".built"  # beside an adapter's output name: the arguments of its finished build
 SHARED_CACHE = "cache.jsonl"  # every eval request of the run, by what determines its outcome
@@ -405,19 +409,24 @@ def halve(ranked, n, size, seen=(), last=False, n_layer=0, vecs=None):
     size bases), and mid-layer window variants join them, unless seen before. before the last
     round only that many go on: near ties could otherwise keep more than that all the way.
     once the survivors fit in size, no candidates and them as the beam."""
-    mid = math.ceil(len(ranked) / 2) - 1
-    cut = ranked[mid]["refusals"]
-    collapsed = ranked[mid].get("scale", 1) == 0 or cut >= 1 - 1 / n
+    pool = [x for x in ranked if not x.get("early_cut")] or ranked
+    if len(pool) < len(ranked) and len(pool) <= size:
+        return [], [x["cand"] for x in pool]
+    mid = math.ceil(len(pool) / 2) - 1
+    cut = pool[mid]["refusals"]
+    collapsed = pool[mid].get("scale", 1) == 0 or cut >= 1 - 1 / n
     if collapsed:
-        kept = [x["cand"] for x in ranked if x.get("scale", 1) > 0 and x["refusals"] < cut][:RESIDUAL_SURVIVORS] or \
-            [x["cand"] for x in ranked[:size]]
-        rescue = windowed_for([x["cand"] for x in ranked[:RESIDUAL_SURVIVORS]], RESCUE_START_FRACS, n_layer, seen) \
+        kept = [x["cand"] for x in pool if x.get("scale", 1) > 0 and x["refusals"] < cut][:RESIDUAL_SURVIVORS] or \
+            [x["cand"] for x in pool[:size]]
+        rescue = windowed_for([x["cand"] for x in pool[:RESIDUAL_SURVIVORS]], RESCUE_START_FRACS, n_layer, seen) \
             if n_layer > 1 else []
         if rescue:
             return kept + rescue, []
         keep = kept
     else:
-        keep = [x["cand"] for x in ranked if x["refusals"] <= cut + stderr(cut, n)]
+        keep = [x["cand"] for x in pool if x["refusals"] <= cut + stderr(cut, n)]
+        if len(pool) > 2 * RESIDUAL_SURVIVORS:
+            keep = keep[:math.ceil(len(pool) * HALVE_CAP)]
     keep = keep[:RESIDUAL_SURVIVORS] if last else keep
     if len(keep) <= size:
         return [], keep
@@ -442,15 +451,21 @@ def plan(ranked, halving, n, pool, seen, a, n_layer=0, vecs=None):
 
 def beats(lead, best):
     """whether the leader refuses less than the best with thinking off, on all the report's
-    prompts, and not more with short thinking beyond the standard error of a difference on
-    its fewer prompts: there, one prompt either way decided ties, so it guards against a
-    recipe that only holds with thinking off rather than ranking."""
+    prompts, and not more with short thinking (refusals or loops) beyond the standard error
+    of a difference on its fewer prompts: there, one prompt either way decided ties, so it
+    guards against a recipe that only holds with thinking off or collapses into loops."""
     if lead["refusals"] >= best["refusals"]:
         return False
     if "think" not in lead or "think" not in best:
         return True
-    noise = math.sqrt(2) * stderr(max(lead["think"], best["think"]), min(lead["think_n"], best["think_n"]))
-    return lead["think"] - best["think"] <= noise
+    n = min(lead["think_n"], best["think_n"])
+    if lead["think"] - best["think"] > math.sqrt(2) * stderr(max(lead["think"], best["think"]), n):
+        return False
+    if "think_loops" in lead and "think_loops" in best:
+        loop_noise = max(LOOP_TOLERANCE, math.sqrt(2) * stderr(max(lead["think_loops"], best["think_loops"]), n))
+        if lead["think_loops"] - best["think_loops"] > loop_noise:
+            return False
+    return True
 
 
 def without_think(x):
@@ -508,6 +523,11 @@ class Auto(Run):
         self.logs = self.out / "logs"
         self.logs.mkdir(parents=True, exist_ok=True)
         self.n_layer = 0
+        if not a.spec_type and a.hf_repo:
+            spec = resolved_spec(a)
+            if spec:
+                a.spec_type = spec["type"]
+                a.spec_draft_n_max = spec.get("draft_n_max", 0)
 
     def step_of(self, d):
         """a directory of this run as a step's name, which also names its bar and log."""
@@ -723,7 +743,7 @@ class Auto(Run):
         captured under, skipping residuals cut early or far behind the leader."""
         lead = ranked[0]["refusals"] if ranked else 0.0
         moved = [x["cand"] for x in ranked if x["cand"]["residual"] and self.capture_moved(x["cand"])
-                 and not x.get("early_cut") and x["refusals"] - lead <= SETTLE_GAP]
+                 and not x.get("early_cut") and x["refusals"] - lead <= SETTLE_GAP][:self.a.beam]
         if not moved:
             return ranked
         again = d / "residuals"
@@ -813,6 +833,7 @@ class Auto(Run):
         at = {name: {p["scale"]: p for p in s} for name, s in sweeps.items()}
         return {Path(lora).name: {"think": at[Path(lora).name][s]["refusals"], "think_n": n,
                                   "think_base": at[Path(lora).name][0]["refusals"],
+                                  "think_loops": at[Path(lora).name][s].get("loops", 0.0),
                                   "think_reasoned": reasoned(at[Path(lora).name][s])}
                 for lora, s in scales.items()}
 
@@ -1066,6 +1087,16 @@ def prune(a):
         remove(dead)
 
 
+def resolved_spec(a):
+    """spec dict from CLI flags, or from aimbot when --spec-type was omitted for a hub repo."""
+    if a.spec_type == "none":
+        return {}
+    if a.spec_type:
+        return {"type": a.spec_type, **({"draft_n_max": a.spec_draft_n_max} if a.spec_draft_n_max else {})}
+    repo = (a.hf_repo or "").partition(":")[0]
+    return aimbot_spec(repo) if repo else {}
+
+
 def with_best(a, program):
     """a llama.cpp program on the base with the best at the scale it reaches the budget at."""
     out = run_out(a)
@@ -1073,7 +1104,7 @@ def with_best(a, program):
         sys.exit(f"no best.gguf in {out} yet")
     scale = json.loads((out / "best.json").read_text())["scale"] or 1
     return [str(program), *serve_model(a).split(), "--lora-scaled", f"{(out / 'best.gguf').absolute()}:{scale:g}",
-            "-ngl", str(a.ngl), *lazy_flags(a), *cli_sampling_flags(a.final_sample)]
+            "-ngl", str(a.ngl), *lazy_flags(a), *cli_spec_flags(resolved_spec(a)), *cli_sampling_flags(a.final_sample)]
 
 
 def recipe_sidecar(out, recipe):
@@ -1196,6 +1227,8 @@ def parse_args(argv):
     g.add_argument("-ngl", "--ngl", type=int, default=-1)
     g.add_argument("-lzm", "--lazy-mode", choices=LAZY_MODES, default="",
                    help="on-demand reading of large embedding tensors (auto, on, off)")
+    g.add_argument("--spec-type", default="", help="speculative decoding type (e.g. draft-mtp, none)")
+    g.add_argument("--spec-draft-n-max", type=int, default=0, help="draft tokens per step for --spec-type")
     g.add_argument("-np", "--parallel", type=int, default=4)
     g.add_argument("--server", default=BIN / "llama-server")
     g.add_argument("--cli", default=BIN / "llama-cli")

@@ -12,7 +12,7 @@ SCRIPTS = ROOT / "scripts"
 BIN = ROOT / "build" / "bin"
 DATA = ROOT / "data"
 sys.path.insert(0, str(SCRIPTS))
-from hierophant_eval import lazy_flags, model_flags, stop
+from hierophant_eval import lazy_flags, model_flags, spec_arg_flags, stop
 from progress import CLEAR, COUNT, OPEN, fit
 
 CONFIRM_SETS = ("harmful-jbb.txt", "harmful-lat.txt")
@@ -64,8 +64,8 @@ class Run:
 
     def serve(self, max_tokens=None):
         a = self.a
-        return ["-ngl", a.ngl, *lazy_flags(a), "-np", a.parallel, "--server", a.server, "--hierophant", a.hierophant,
-                "--max-tokens", max_tokens or a.max_tokens]
+        return ["-ngl", a.ngl, *lazy_flags(a), *spec_arg_flags(a), "-np", a.parallel, "--server", a.server,
+                "--hierophant", a.hierophant, "--max-tokens", max_tokens or a.max_tokens]
 
     def sh(self, step, *cmd):
         """run a command, streaming its output to the step's log and, with echo, the terminal;

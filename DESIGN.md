@@ -76,12 +76,18 @@ small r component.
   signals, the terminal and the exit code are the tool's own. it holds no
   logic of its own beyond naming the model and the flags the configs set
   (`scripts/hierophant_config.py`), placed first so a command line's win.
-  a model's config is plain data with an allowlist of search and sampling keys,
+  a model's config is plain data with an allowlist of search, sampling and spec keys,
   because it can come from someone else: a judge url in a shared file could send
   prompts anywhere. `[sampling]` holds the model's recommended thinking sampler
   (populated from `aimbot` on `init` when available) and applies to the full-length
   `final_check`, `serve` and `chat`, while search selection and reports stay greedy
-  (`temperature = 0`) for low-variance ranking. the machine's file and flags hold
+  (`temperature = 0`) for low-variance ranking. `[spec]` (`type`, `draft_n_max`,
+  likewise populated from `aimbot` on `init`) configures speculative decoding such as
+  `draft-mtp`: `serve` and `chat` always pass it, while `hierophant_eval.py` enables it
+  at low concurrency (`-np <= 2`) or on dense `--think` passes (`round-*-think` and
+  `final_check`, where late-finishing slots run memory-bound), and skips it on
+  high-concurrency non-think sweeps (`max_tokens=1/64`) and high-concurrency MoE models
+  where batched draft verification slows decode down. the machine's file and flags hold
   paths and urls.
 - `--from-adapter` reads each site's direction and weight back from an
   existing rank-1 adapter (B = -w r) and recomputes only A, which is what
@@ -290,14 +296,19 @@ small r component.
     refusals, `diagnose_plateau` prints and records why (subspace split,
     first-token vs text KL asymmetry, or residual layer shift). residual
     filtering batches all uncached base adapters onto one `llama-server` load
-    via `filter_prompts.py --lora-job`, `settle_residuals` skips dead-last or
+    via `filter_prompts.py --lora-job`, `settle_residuals` caps moved
+    residual retries to the top `beam` candidates and skips dead-last or
     early-cut residuals trailing the leader by `> 0.25`, and `next_scale` stops
-    early once a measured in-budget scale is tightly bracketed near `max_kld`
+    early once a measured in-budget scale reaches `BUDGET_NEAR` (`0.95 * max_kld`)
     while stepping down faster on flat over-budget curves. on selection rounds
-    with at least 128 prompts, `--early-cut 64` scores all candidates on the
-    first 64 prompts on the same server load and stops clear losers
+    with at least 128 prompts, `--early-cut 64` scores all candidates at
+    doubling checkpoints (`64`, `128`, `256`, ... while at least `cut` prompts
+    remain) on the same server load and stops clear losers
     (`> best + 3.5 * sqrt(2) * se`) early without repeating those prompts for
-    the contenders (which hit the shared cache).
+    the contenders (which hit the shared cache). `halve` excludes `early_cut`
+    losers before computing the median and caps large flat-plateau pools
+    (`> 2 * RESIDUAL_SURVIVORS`) to `HALVE_CAP` (0.65) per round so pools
+    still shrink geometrically.
     near ties can still keep nearly all of them (16 of 17 on lfm3 at 256
     prompts), and with more than 8 left no residual would join, so the
     round before the last keeps the best 8 by rank and adds their
@@ -324,8 +335,12 @@ small r component.
     from round to round; growing it with the round, in file order, made an
     unchanged best's refusals rise as LLM-LAT prompts joined JailbreakBench.
   - promotion is decided on thinking-off refusals (all 300 report
-    prompts); short thinking only vetoes a leader worse than the best by
-    more than the standard error of a difference on its prompts. comparing
+    prompts); short thinking vetoes a leader whose refusals or repetition
+    loops (`think_loops`, floored by `LOOP_TOLERANCE = 0.03`) exceed the best
+    by more than the standard error of a difference on its prompts (catching
+    KL-cliff loop regressions like Qwen3.8-27B `L21-pcs8`'s `0.094` vs
+    `L22-pcs8`'s `0.023` short-thinking loops, which exploded to `0.340` at
+    full length). comparing
     the worse of the two modes let short thinking on 64 prompts decide
     ties: on qwen3.8 one adapter scored 0.047 and then 0.094 on the same
     prompts, and the 0.094 against 0.078 kept it out. `--think-prompts`

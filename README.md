@@ -4,6 +4,14 @@ abliteration LoRA adapters made directly from a quantized GGUF. instead of
 storing a second, decensored copy of a model, keep the GGUF you already serve
 and a rank-1 or rank-2 adapter computed from its own weights.
 
+it combines filtered difference-of-means directions, projected abliteration
+(harmless-mean and top harmless PC orthogonalization via `--harmless-pcs`, or
+regularized LDA whitening via `--harmless-ridge`), iterative rank-2 residuals
+(`-res`), multi-layer pairs (`A+B`) and band blends (`A~B`), depth windows and
+tapered or per-component curves (`-fromN`, `-taper`, `curves`), and high-quant
+direction transfer (`--dirs-from`), chosen by a KL-budgeted automated search
+(first-token and WikiText KL) with thinking and loop checks.
+
 ## build
 
 ```
@@ -61,12 +69,15 @@ or a `.gguf` file, and `--quant` picks a quant where the config has several:
 ```
 
 `status` alone lists every config. a `[search]` table sets `build`'s flags
-for that model (`think_effort = "low"`), and an optional `[sampling]` table
+for that model (`think_effort = "low"`), an optional `[sampling]` table
 (`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repeat_penalty`,
 auto-populated from `aimbot` when `./hierophant init` runs) sets the sampler
 used for full-length `final_check`, `serve` and `chat` while search selection
-stays greedy. a config can be shared, so it can only set model/search/sampling
-settings: paths, URLs and programs come from flags or from
+stays greedy, and an optional `[spec]` table (`type`, `draft_n_max`, also
+auto-populated from `aimbot`) enables speculative decoding such as `draft-mtp`
+for `serve`, `chat`, low-concurrency evals, and dense `--think` evals. a config
+can be shared, so it can only set model/search/sampling/spec settings: paths,
+URLs and programs come from flags or from
 `~/.config/hierophant/config.toml`, which holds what belongs to the machine:
 
 ```toml
@@ -82,8 +93,8 @@ upload = true       # `publish MODEL` uploads as well as stages
 
 a flag on the command line always wins, and `./hierophant config MODEL`
 prints the flags a command gets from these files. `./hierophant init REPO`
-writes a new config (filling `license` and `[sampling]` from `aimbot` when
-available).
+writes a new config (filling `license`, `[sampling]` and `[spec]` from `aimbot`
+when available).
 
 a build on another machine writes its config there, and a launch (below)
 brings it back; the newer copy of a config wins, so review it with
@@ -335,7 +346,7 @@ directions from the highest precision that fits, search once on a high quant,
 and reuse those directions for every lower quant:
 
 ```
-# 1. create the model config (fills license and [sampling] from aimbot)
+# 1. create the model config (fills license, [sampling] and [spec] from aimbot)
 ./hierophant init unsloth/Qwen4-35B-A3B-GGUF
 
 # 2. capture high-precision directions and search once for the winning recipe
