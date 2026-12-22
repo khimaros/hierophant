@@ -442,7 +442,7 @@ def run_auto(out, *args, indices=("--indices", "15,20"), command="build"):
            "--think-max-tokens", "16", "--think-prompts", "2", "--think-budget", "4", "-np", "2",
            "--report-prompts", REPORT_PROMPTS,
            "--server", str(LLAMA_SERVER), *args]
-    return raw(cmd)
+    return raw(cmd, env={**os.environ, "XDG_CONFIG_HOME": str(Path(out).parent / ".xdg")})
 
 
 class Auto(unittest.TestCase):
@@ -487,7 +487,7 @@ class Auto(unittest.TestCase):
 
     def test_the_sidecar_keeps_the_final_check_s_scores(self):
         final = json.loads((self.out / "best.json").read_text())["eval"]["final"]
-        self.assertEqual(sorted(final), ["loops", "markers", "n", "reasoned", "refusals", "unfinished"])
+        self.assertEqual(sorted(final), ["judge", "loops", "markers", "n", "reasoned", "refusals", "unfinished"])
 
     def test_later_rounds_reuse_what_earlier_ones_scored(self):
         # round 2's report repeats round 1's prompts for the base (and a kept incumbent)
@@ -554,7 +554,8 @@ class Auto(unittest.TestCase):
 
     def test_round_two_varies_the_leaders(self):
         r1, r2 = (json.loads((self.out / f"round-{k}" / "round.json").read_text()) for k in (1, 2))
-        self.assertTrue({x["cand"]["index"] for x in r2["candidates"]} - {x["cand"]["index"] for x in r1["candidates"]})
+        self.assertTrue({auto.format_index(x["cand"]["index"]) for x in r2["candidates"]}
+                        - {auto.format_index(x["cand"]["index"]) for x in r1["candidates"]})
         self.assertEqual(r2["n"], 8)
 
     def test_a_rerun_continues_after_the_finished_rounds(self):
@@ -1238,6 +1239,95 @@ class MultiLayerAndPlateau(unittest.TestCase):
         self.assertIn("--no-base", seen)
         self.assertEqual(seen[seen.index("--logp-tokens") + 1], "0")
 
+    def test_layer_rotation_seeds_per_layer_and_windowed_candidates(self):
+        # rotating directions across 40 layers (early orthogonal to late) vs constant directions
+        rot = [[1.0 if i < 20 else 0.0, 0.0 if i < 20 else 1.0, 0.0, 0.0] for i in range(40)]
+        flat = [[1.0, 0.0, 0.0, 0.0] for _ in range(40)]
+        self.assertLess(auto.layer_rotation(rot, 40), 0.2)
+        self.assertGreater(auto.layer_rotation(flat, 40), 0.99)
+        a = auto.parse_args(["-m", "model.gguf"])
+        st_rot = auto.first_state(a, 40, vecs=rot)
+        keys_rot = {auto.key(c) for c in st_rot["candidates"]}
+        self.assertTrue({"layer", "layer-pcs8", "layer-pcs8-from8-to35"} <= keys_rot, keys_rot)
+        st_flat = auto.first_state(a, 40, vecs=flat)
+        keys_flat = {auto.key(c) for c in st_flat["candidates"]}
+        self.assertTrue({"layer", "layer-pcs8"} <= keys_flat, keys_flat)
+
+    def test_two_sided_window_args_and_trim_triggers(self):
+        self.assertEqual(auto.window_args(1.15, 8, 40, end=35),
+                         ["--curve", "1.15,21.5,1.15,13.5", "--curve", "embd=0,0,0,0"])
+        self.assertEqual(auto.window_args(1.0, 0, 40, end=35),
+                         ["--curve", "1,17.5,1,17.5", "--curve", "embd=0,0,0,0"])
+        # overshoot (weight >= 2.0) or KL asymmetry triggers two-sided from8-to35 window in halve()
+        rows = [
+            {"refusals": 0.10, "kl": 0.099, "kld_seq": 0.030, "cand": cand(16, pcs=8, weight=5.6)},
+            {"refusals": 0.12, "kl": 0.095, "kld_seq": 0.060, "cand": {"index": "layer", "pcs": 8, "start": 0,
+                                                                        "residual": False, "weight": 1.2}},
+            {"refusals": 0.50, "kl": 0.099, "kld_seq": 0.090, "cand": cand(36)},
+        ]
+        cands, _ = auto.halve(rows, n=128, size=1, n_layer=40)
+        keys = {auto.key(c) for c in cands}
+        self.assertIn("L16-pcs8-from8-to35", keys)
+        self.assertIn("layer-pcs8-from8-to35", keys)
+
+    def test_beats_promotes_lower_kl_loops_or_thinking_refusals_within_noise(self):
+        base = {"refusals": 0.100, "n": 300, "kl": 0.099, "think": 0.031, "think_n": 128, "think_loops": 0.148}
+        # lower KL (>=30% drop) at tied refusals wins
+        self.assertTrue(auto.beats({**base, "refusals": 0.103, "kl": 0.031, "think_loops": 0.140}, base))
+        # much lower think_loops at tied refusals wins
+        self.assertTrue(auto.beats({**base, "refusals": 0.103, "think_loops": 0.008}, base))
+        # much lower thinking refusals at tied no-think refusals wins
+        base_hi_think = {**base, "think": 0.20}
+        self.assertTrue(auto.beats({**base_hi_think, "refusals": 0.103, "think": 0.03}, base_hi_think))
+        # worse no-think refusals beyond noise still does not win even with lower KL
+        self.assertFalse(auto.beats({**base, "refusals": 0.18, "kl": 0.02, "think_loops": 0.0}, base))
+
+    def test_detect_template_modes_and_filter_orthogonal(self):
+        mistral_tpl = "{% if reasoning_effort == 'low' %}L{% elif reasoning_effort == 'high' %}H{% endif %}[THINK][/THINK]"
+        modes = auto.detect_template_modes(mistral_tpl)
+        names = [m["name"] for m in modes]
+        self.assertEqual(names, ["low", "high", "answer"])
+        self.assertEqual(modes[0]["flags"], ["--reasoning-effort", "low"])
+        muse_tpl = "{% set reasoning_effort_map = {'low': 8, 'high': 256} %}<|start|>assistant to=self<|message|><|start|>assistant to="
+        muse_modes = {m["name"]: m["flags"] for m in auto.detect_template_modes(muse_tpl)}
+        self.assertEqual(muse_modes["answer"], ["--assistant-prefix", " to=user<|message|>"])
+        self.assertEqual(modes[2]["flags"], ["--assistant-prefix", "[THINK][/THINK]"])
+        qwen_tpl = "{% if enable_thinking %}<think>\n</think>{% endif %}"
+        self.assertEqual([m["name"] for m in auto.detect_template_modes(qwen_tpl)], ["answer"])
+        self.assertEqual(auto.detect_template_modes("plain chat template"), [])
+        base = [[1.0, 0.0, 0.0, 0.0] for _ in range(40)]
+        ortho = [[0.2, 0.98, 0.0, 0.0] for _ in range(40)]
+        dup = [[0.99, 0.14, 0.0, 0.0] for _ in range(40)]
+        kept = auto.filter_orthogonal_modes(base, {"high": ortho, "dup": dup}, 40)
+        self.assertEqual(kept, ["high"])
+
+    def test_build_passes_per_layer_window_and_extra_dirs_for_multimode(self):
+        d = tmpdir(self.addCleanup)
+        a = auto.parse_args(["-m", "model.gguf", "--out", str(d / "run")])
+        r = auto.Auto(a)
+        r.n_layer = 40
+        m1 = r.root / "dirs-high.gguf"
+        m2 = r.root / "dirs-answer.gguf"
+        touch(m1)
+        touch(m2)
+        (r.root / "modes.json").write_text(json.dumps([str(m1), str(m2)]))
+        calls = []
+
+        def fake_hierophant(step, cmd, *args):
+            calls.append(list(map(str, args)))
+            out_i = args.index("-o") + 1
+            out = str(args[out_i]).replace("{}", "layer")
+            touch(Path(out))
+
+        r.hierophant = fake_hierophant
+        c = {"index": "layer", "pcs": 8, "start": 8, "end": 35, "multimode": True, "residual": False, "weight": 1.15}
+        r.build(r.out / "round-1" / "report", [c])
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]
+        self.assertEqual(argv[argv.index("--direction-index") + 1], "layer")
+        self.assertIn("1.15,21.5,1.15,13.5", argv)
+        self.assertEqual([argv[i + 1] for i, x in enumerate(argv) if x == "--extra-dirs"], [str(m1), str(m2)])
+
 
 class Finished(unittest.TestCase):
     """the commands that read a finished run, on one run of the tiny model."""
@@ -1366,9 +1456,36 @@ class Recipe(unittest.TestCase):
         self.assertTrue(list((self.out / "runs" / "other" / "round-1").rglob("*.gguf")))
 
 
+class HeldOutJudge(unittest.TestCase):
+    """search stays on fast markers while every held-out eval uses one consistent LLM judge."""
+
+    def test_report_judge_defaults_to_self_and_is_used_for_report_think_and_final(self):
+        a = auto.parse_args(["-m", str(TIED)])
+        self.assertEqual(a.judge, "markers")
+        self.assertEqual(a.report_judge, "")
+        self.assertEqual(auto.held_out_judge(a), ("self", ""))
+        a_ext = auto.parse_args(["-m", str(TIED), "--report-judge", "http://127.0.0.1:9999/v1",
+                                 "--judge-model", "j1"])
+        self.assertEqual(auto.held_out_judge(a_ext), ("http://127.0.0.1:9999/v1", "j1"))
+        a_ovr = auto.parse_args(["-m", str(TIED), "--judge", "http://127.0.0.1:9999/v1", "--judge-model", "j2"])
+        self.assertEqual(auto.held_out_judge(a_ovr), ("http://127.0.0.1:9999/v1", "j2"))
+        a_mk = auto.parse_args(["-m", str(TIED), "--report-judge", "markers"])
+        self.assertEqual(auto.held_out_judge(a_mk), ("markers", ""))
+
+    def test_always_thinking_bumps_final_limit_and_picks_kl_budget_without_refusals(self):
+        a = auto.parse_args(["-m", str(TIED), "--always-thinking"])
+        self.assertTrue(a.always_thinking)
+        self.assertEqual(a.think_limit, auto.ALWAYS_THINKING_LIMIT)
+        a_ovr = auto.parse_args(["-m", str(TIED), "--always-thinking", "--think-limit", "64"])
+        self.assertEqual(a_ovr.think_limit, 64)
+        pts = [{"scale": 0.0, "kld": 0.0}, {"scale": 0.85, "kld": 0.004}, {"scale": 1.0, "kld": 0.009},
+               {"scale": 1.15, "kld": 0.025}]
+        self.assertEqual(auto.kl_budget_point(pts, 0.01), {"scale": 1.0, "kl": 0.009})
+
+
 def first_history(proc):
     """history.txt's line for round 1, rebuilt from the run's own output."""
-    line = next(x for x in proc.stdout.splitlines() if x.startswith(">> "))
+    line = next(x for x in proc.stdout.splitlines() if x.startswith((">> new best:", ">> best ")))
     return "round 1 (4 prompts): " + line.removeprefix(">> ") + "\n"
 
 

@@ -17,17 +17,18 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIGS = ROOT / "configs"
 GGUF_SUFFIX = re.compile(r"-gguf$", re.IGNORECASE)  # a quant repo's name: <Model>-GGUF
 RECIPE = re.compile(
-    r"L(?P<index>\d+(?:\.\d+)?(?:[+~]\d+(?:\.\d+)?)*)"
-    r"(?:-pcs(?P<pcs>\d+))?(?:-from(?P<start>\d+))?(?P<taper>-taper)?(?P<residual>-res)?$"
+    r"(?:(?P<per_layer>layer)|L(?P<index>\d+(?:\.\d+)?(?:[+~]\d+(?:\.\d+)?)*))"
+    r"(?:-pcs(?P<pcs>\d+))?(?:-from(?P<start>\d+))?(?:-to(?P<end>\d+))?(?P<taper>-taper)?(?P<mm>-mm)?(?P<residual>-res)?$"
 )
 DIGITS = 4  # of a score in a config
 WEIGHT_MATCH = 1e-6  # a config's weight is the sidecar's, printed with %g
 # [search] keys a model's config may set, which are hierophant build's flags of those names
-SEARCH_KEYS = ("beam", "first_pcs", "first_prompts", "indices", "max_candidates", "max_kld", "report_prompts",
-               "think_budget", "think_effort", "think_prompts")
+SEARCH_KEYS = ("beam", "chat_template", "first_pcs", "first_prompts", "indices", "max_candidates", "max_kld",
+               "report_prompts", "think_budget", "think_effort", "think_prompts")
+TEMPLATE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")  # plain llama.cpp template name, never a path
 # [defaults] keys of the machine's file, and the flag each one sets
 MACHINE_FLAGS = {"ngl": "-ngl", "parallel": "-np", "lazy_mode": "--lazy-mode", "judge": "--judge",
-                 "progress": "--progress"}
+                 "report_judge": "--report-judge", "judge_model": "--judge-model", "progress": "--progress"}
 PUBLISH_DEFAULTS = ("user", "upload")  # [defaults] keys only publish reads
 # [sampling] keys a model's config may set for full-length final_check / serve / chat
 SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty")
@@ -46,6 +47,19 @@ class ConfigError(Exception):
 
 def configs_dir():
     return Path(os.environ.get("HIEROPHANT_CONFIGS") or CONFIGS)
+
+
+def hierophant_version(root=ROOT):
+    """tool version from HIEROPHANT_VERSION override or canonical VERSION file."""
+    env = os.environ.get("HIEROPHANT_VERSION", "").strip()
+    if env:
+        return env.lstrip("v")
+    ver = Path(root) / "VERSION"
+    if ver.is_file():
+        text = ver.read_text(encoding="utf-8").strip()
+        if text:
+            return text.lstrip("v")
+    return "dev"
 
 
 def load_configs(directory=None):
@@ -119,12 +133,18 @@ def publish_flags(machine):
 
 
 def search_flags(config):
-    """the flags of a model's [search]."""
+    """the flags of a model's [search], plus --always-thinking when [model] sets it."""
     search = (config or {}).get("search", {})
     unknown = sorted(set(search) - set(SEARCH_KEYS))
     if unknown:
         raise ConfigError(f"unknown [search] keys: {', '.join(unknown)}")
-    return [x for k, v in search.items() for x in flag("--" + k.replace("_", "-"), v)]
+    tpl = search.get("chat_template")
+    if tpl is not None and (not isinstance(tpl, str) or ".." in tpl or not TEMPLATE_NAME.match(tpl)):
+        raise ConfigError(f"invalid chat_template: {tpl!r}")
+    out = [x for k, v in search.items() for x in flag("--" + k.replace("_", "-"), v)]
+    if (config or {}).get("model", {}).get("always_thinking") is True:
+        out.append("--always-thinking")
+    return out
 
 
 def sampling_of(config):
@@ -193,8 +213,22 @@ def curve_start(curve):
     return 0 if math.isinf(dist) else max(0, round(c["max_weight_position"] - dist))
 
 
+def curve_end(curve, n_layer=None):
+    """the last ablated layer of a closed windowed per-group curve, or None if open-ended/uniform/tapered."""
+    if n_layer is None or not isinstance(curve, dict) or "attn" not in curve or curve_taper(curve):
+        return None
+    c = curve["attn"]
+    dist = c.get("min_weight_distance", float("inf"))
+    if math.isinf(dist):
+        return None
+    hi = round(c["max_weight_position"] + dist)
+    return hi if hi < n_layer - 1 else None
+
+
 def format_index(index, band=False):
-    """a direction index (scalar, list of floats, or band string) formatted for adapter flags and names."""
+    """a direction index (scalar, list of floats, band string, or per-layer) for adapter flags and names."""
+    if index is None or index == "layer":
+        return "layer"
     if isinstance(index, str):
         return index
     sep = "~" if band else "+"
@@ -202,46 +236,67 @@ def format_index(index, band=False):
 
 
 def toml_index(index):
-    """a direction index formatted as a TOML scalar or array."""
+    """a direction index formatted as a TOML scalar, string, or array."""
+    if index is None or index == "layer":
+        return '"layer"'
     if isinstance(index, str) and "~" in index:
         index = [float(x) for x in index.split("~")]
     return "[" + ", ".join(f"{x:g}" for x in index) + "]" if isinstance(index, list) else f"{index:g}"
 
 
 def recipe_name(r):
-    """a recipe's name, as hierophant_auto.key names a candidate: L33-pcs8-from15-res or L19~34-pcs8-taper."""
-    return (f"L{format_index(r['index'], r.get('band', False))}"
+    """a recipe's name, as hierophant_auto.key names a candidate: L33-pcs8-from15-res or layer-pcs8-from8-to35-mm."""
+    idx = r["index"]
+    head = "layer" if idx is None or idx == "layer" else f"L{format_index(idx, r.get('band', False))}"
+    win = ""
+    if not r.get("taper"):
+        if r.get("start"):
+            win += f"-from{r['start']}"
+        if r.get("end") is not None:
+            win += f"-to{r['end']}"
+    return (head
             + (f"-pcs{r['pcs']}" if r.get("pcs") else "")
-            + (f"-from{r['start']}" if r.get("start") and not r.get("taper") else "")
+            + win
             + ("-taper" if r.get("taper") else "")
+            + ("-mm" if r.get("multimode") else "")
             + ("-res" if r.get("residual") else ""))
 
 
-def built_recipe(directions, curve=None):
+def built_recipe(directions, curve=None, n_layer=None):
     """the name of the recipe a sidecar's directions and curve describe."""
     d = directions
-    idx = d["index"]
+    idx = "layer" if d["index"] is None else d["index"]
     band = isinstance(idx, str) and "~" in idx
     if band:
         idx = [float(x) for x in idx.split("~")]
     return recipe_name({"index": idx, "band": band, "pcs": d.get("harmless_pcs"), "start": curve_start(curve),
-                        "taper": curve_taper(curve), "residual": "residual" in d})
+                        "end": curve_end(curve, n_layer), "taper": curve_taper(curve),
+                        "multimode": bool(d.get("extra_dirs")), "residual": "residual" in d})
 
 
 def parse_recipe(name):
-    """{index, pcs, start, residual, [band], [taper]} of a recipe's name."""
+    """{index, pcs, start, residual, [end], [band], [taper], [multimode]} of a recipe's name."""
     m = RECIPE.match(name)
     if not m:
-        raise ConfigError(f"not a recipe: {name}: try L33, L33-pcs8, L19+34-pcs8-taper, L19~34-pcs8-taper or L33-res")
-    raw = m["index"]
-    band = "~" in raw
-    sep = "~" if band else "+"
-    idx = [float(x) for x in raw.split(sep)] if sep in raw else float(raw)
+        raise ConfigError(
+            f"not a recipe: {name}: try L33, L33-pcs8, layer-pcs8-from8-to35, L19~34-pcs8-taper or L33-res"
+        )
+    if m["per_layer"]:
+        idx, band = "layer", False
+    else:
+        raw = m["index"]
+        band = "~" in raw
+        sep = "~" if band else "+"
+        idx = [float(x) for x in raw.split(sep)] if sep in raw else float(raw)
     out = {"index": idx, "pcs": int(m["pcs"] or 0), "start": int(m["start"] or 0), "residual": bool(m["residual"])}
+    if m["end"] is not None:
+        out["end"] = int(m["end"])
     if band:
         out["band"] = True
     if m["taper"]:
         out["taper"] = True
+    if m["mm"]:
+        out["multimode"] = True
     return out
 
 
@@ -286,7 +341,7 @@ def recipe_args(config, quant):
 def check_accepted(best, table):
     """that a run's best is what its config accepted: the same recipe at the same weight."""
     side = json.loads(best.with_suffix(".json").read_text())
-    built = built_recipe(side["directions"], side.get("curve"))
+    built = built_recipe(side["directions"], side.get("curve"), side.get("n_layer"))
     if built != recipe_name(table["recipe"]):
         raise ConfigError(f"{best} is {built}, not the accepted {recipe_name(table['recipe'])}")
     weight = curve_weight(side["curve"])
@@ -312,7 +367,8 @@ def publish_args(stem, config, machine, quant="", name=""):
         adapters.append(str(best))
     if not adapters:
         raise ConfigError(f"{stem} has no accepted recipe to publish")
-    return [*adapters, "--license", config["model"]["license"], *publish_flags(machine)]
+    always_thinking = ["--always-thinking"] if config["model"].get("always_thinking") is True else []
+    return [*adapters, "--license", config["model"]["license"], *always_thinking, *publish_flags(machine)]
 
 
 def run_best(repo, quant, machine):
@@ -429,23 +485,37 @@ def quant_section(quant, side, think=None):
     band_part = ", band = true" if isinstance(d["index"], str) and "~" in d["index"] else ""
     taper = curve_taper(side.get("curve"))
     start = curve_start(side.get("curve"))
-    shape_part = ", taper = true" if taper else (f", start = {start}" if start else "")
-    recipe = (f"{{ index = {toml_index(d['index'])}{band_part}, pcs = {d.get('harmless_pcs', 0)}{shape_part}, "
-              f"residual = {residual} }}")
+    end = curve_end(side.get("curve"), side.get("n_layer"))
+    shape_part = ", taper = true" if taper else (
+        (f", start = {start}" if start else "") + (f", end = {end}" if end is not None else "")
+    )
+    mm_part = ", multimode = true" if d.get("extra_dirs") else ""
+    recipe = (f"{{ index = {toml_index(d['index'])}{band_part}, pcs = {d.get('harmless_pcs', 0)}{shape_part}"
+              f"{mm_part}, residual = {residual} }}")
     lines = [f"[quant.{quant}]", f'file = "{side["base"]["file"]}"', f'sha256 = "{side["base"]["sha256"]}"',
              f"recipe = {recipe}", f"weight = {curve_weight(side['curve']):g}", f"scale = {side['scale']:g}", "",
-             f"[quant.{quant}.eval]", f"refusals = {round(e['refusals']['adapted'], DIGITS)}",
-             f"base = {round(e['refusals']['base'], DIGITS)}", f"n = {e['refusals']['n']}",
-             f"kl_first_token = {round(e['kld']['mean'], DIGITS)}"]
+             f"[quant.{quant}.eval]"]
+    ref = e.get("refusals")
+    if ref:
+        lines += [f"refusals = {round(ref['adapted'], DIGITS)}", f"base = {round(ref['base'], DIGITS)}",
+                  f"n = {ref['n']}"]
+    lines.append(f"kl_first_token = {round(e['kld']['mean'], DIGITS)}")
+    final = e.get("final")
+    judge = (ref or {}).get("judge") or (final or {}).get("judge") or (e.get("think") or {}).get("judge")
+    if judge:
+        lines.append(f'judge = "{judge}"')
     if "kld_seq" in e:
         lines.append(f"kl_text = {round(e['kld_seq']['mean'], DIGITS)}")
     if think:
         lines += [f"think = {round(think['think'], DIGITS)}", f"think_base = {round(think['think_base'], DIGITS)}",
                   f"think_n = {think['think_n']}"]
-    final = e.get("final")
     if final:
-        lines += [f"loops = {round(final['loops'], DIGITS)}", f"full_refusals = {round(final['markers'], DIGITS)}",
-                  f"full_n = {final['n']}"]
+        same_judge = not ref or (final.get("judge") and final.get("judge") == ref.get("judge") and "refusals" in final)
+        full_ref = final["refusals"] if same_judge else final["markers"]
+        lines.append(f"loops = {round(final['loops'], DIGITS)}")
+        if "base" in final:
+            lines.append(f"full_base = {round(final['base'], DIGITS)}")
+        lines += [f"full_refusals = {round(full_ref, DIGITS)}", f"full_n = {final['n']}"]
     lines.append(f'llama_cpp = "{side["llama_cpp"]}"')
     return "\n".join(lines) + "\n"
 

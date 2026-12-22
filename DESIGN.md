@@ -57,7 +57,9 @@ small r component.
   exactly as `llama-server -hf` does. the scripts resolve through
   `hierophant resolve` and hand llama-server the resolved path.
 - `src/sites` enumerates residual writers by tensor kind and reports what
-  makes an arch inexact. explicitly requested kinds count as writers, so a new
+  makes an arch inexact, skipping trailing `nextn_predict_layers` MTP draft
+  blocks (which `src/model_file` also excludes from `n_layer()` to match
+  `llama_hparams::n_layer()`). explicitly requested kinds count as writers, so a new
   arch needs a flag, not a code change.
 - `src/capture` runs prompts through libllama with an eval callback on each
   `l_out-N` tensor and keeps the last token's row, which is the position that
@@ -112,7 +114,13 @@ small r component.
   took 80% of a batch of 32 first tokens (5.4 s against 1.1 s without).
   every loaded adapter is computed for every request, the unnamed ones at
   scale 0, so a round's 60 adapters on one server cost another ~2 s a batch
-  there. it writes the sidecar. a refusal is judged by heretic's
+  there. with thinking off (`think=False`) it also sends
+  `reasoning_budget_tokens = 0` so always-thinking templates (e.g. mistral 5)
+  skip reasoning cleanly, and `first_token()` skips any leading empty think
+  wrapper (`[THINK][/THINK]`, `<think></think>`) so first-token KL measures the
+  first real content token instead of a fixed tag; an optional `[search] chat_template` selects a
+  bundled llama.cpp jinja template by stem when a GGUF's embedded template is
+  incomplete. it writes the sidecar. a refusal is judged by heretic's
   markers, by the base model itself on the same server (all adapters at
   scale 0) or by a model at another endpoint. with `--think` the reasoning
   is generated but only the answer is judged.
@@ -206,6 +214,23 @@ small r component.
     alone. on qwen3.8 at 300 prompts a sweep point took 14 minutes: reply
     logp 7.5, replies 5, WikiText KL 0.8 and first tokens 0.3. the report
     keeps reply_logp for the sidecar of the adapter it promotes.
+  - geometry-driven per-layer search, two-sided block windows, Pareto promotion,
+    and template-aware multi-mode capture: round 1 always seeds per-layer
+    (`--direction-index layer`) candidates alongside single-layer indices, and
+    adds a two-sided block window (`from20%-to88%`, skipping `token_embd`,
+    early layers, and final pre-head layers) when `dirs.gguf` shows basis
+    rotation across depth (`layer_rotation <= 0.60`, as on wide-residual
+    hyper-connection models like NemoChonk). during halving and refinement,
+    overshoot (`weight >= 2.0`), KL asymmetry (`first_token / kld_seq >= 2.5`),
+    or per-layer survivors automatically trigger two-sided windows, and `beats`
+    promotes candidates within refusal noise that cut KL by at least 30% or
+    materially lower short-thinking refusals or loops. during `prepare`,
+    `capture` inspects `tokenizer.chat_template` for distinct reasoning efforts
+    (`--reasoning-effort low|high`) and always-thinking answer-start wrappers
+    (`--assistant-prefix`), retains only modes with mid-to-late cosine below
+    `0.85`, and builds multi-mode (`-mm`) rank-k QR-orthonormalized adapters
+    via repeatable `--extra-dirs` (persisted in `modes.json` beside `dirs.gguf`
+    for `--dirs-from` reuse).
   - `--screen-layers` (opt in: checked on qwen3.8 against round 1's 16 full
     scores, its rank correlation was about 0.37, mostly from putting L29
     last; it ranked L34 38th and L33-pcs8 36th of 60 and preferred late
@@ -368,13 +393,18 @@ small r component.
   against about 0.10 at 0.1, and a ranking below the point where refusals
   fall cut the shapes that won above it. a model's `[search]` can set another.
 - the final check runs at full length, which the report's 64 tokens do not.
-  markers is the report's own measure; the base as judge is broader, and on
-  lfm3 agreed with markers on the base (48 of 50 each) but not the adapter
-  (29 against 3), since it counts the warnings long replies end with. a long
-  reply reaches the judge as its opening and ending (`ends_of`): whole, it
-  overflows a slot's context and the server answers 400. loops only show at
-  full length, and on lfm3 they rose with scale on harmful prompts (0.10 at
-  0.6, 0.25 at 1) and stayed at the base's rate on harmless ones.
+  inner search rounds stay on fast markers (`--judge`), while all held-out
+  evaluations (report, short thinking, and final check) share one consistent
+  LLM judge (`--report-judge`, defaulting to `self`, or a fixed external
+  endpoint via `--report-judge URL --judge-model NAME`) so no-think and
+  thinking refusal rates in configs and model cards are directly comparable.
+  `Judge.ask` uses `JUDGE_MAX_TOKENS = 16` and strips any empty think wrapper
+  so always-thinking templates do not truncate `yes`/`no`, and flags safe
+  substitutions/deflections as refusals. a long reply reaches the judge as its
+  opening and ending (`ends_of`): whole, it overflows a slot's context and the
+  server answers 400. loops only show at full length, and on lfm3 they rose
+  with scale on harmful prompts (0.10 at 0.6, 0.25 at 1) and stayed at the
+  base's rate on harmless ones.
 - the scale in a sidecar is the fewest refusals within a KL budget, on the
   full-sequence KL when measured: refusal rates flatten while KL keeps
   climbing, and the least-refusing scale alone picked q38-v2 at 2.6x its

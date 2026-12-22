@@ -1,6 +1,7 @@
 """capture, adapter and info, checked against llama.cpp's own forward pass."""
 
 import math
+import struct
 import subprocess
 import sys
 import unittest
@@ -58,6 +59,64 @@ class Info(unittest.TestCase):
         self.assertIn("6 sites", out)
         self.assertNotIn("ffn_down_exps", out)
 
+    def _write_gguf(self, name, arch, n_embd, block_count, tensors, extra_ints=()):
+        import struct
+
+        def s(text):
+            b = text.encode()
+            return struct.pack("<Q", len(b)) + b
+
+        kvs = [
+            s("general.architecture") + struct.pack("<I", 8) + s(arch),
+            s(f"{arch}.embedding_length") + struct.pack("<II", 4, n_embd),
+            s(f"{arch}.block_count") + struct.pack("<II", 4, block_count),
+            *(s(k) + struct.pack("<II", 4, v) for k, v in extra_ints),
+        ]
+        hdr = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kvs)) + b"".join(kvs)
+        off = 0
+        for tname, ne in tensors:
+            hdr += s(tname) + struct.pack(f"<I{len(ne)}QIQ", len(ne), *ne, 0, off)
+            n = 1
+            for dim in ne:
+                n *= dim
+            off += (n * 4 + 31) // 32 * 32
+        pad = (len(hdr) + 31) // 32 * 32 - len(hdr)
+        path = tmpdir(self.addCleanup) / name
+        path.write_bytes(hdr + b"\x00" * (pad + off))
+        return path
+
+    def test_latent_moe_uses_ffn_latent_up_as_site(self):
+        path = self._write_gguf("latent.gguf", "nemochonk", 4, 1, [
+            ("token_embd.weight", [4, 8]),
+            ("output.weight", [4, 8]),
+            ("blk.0.attn_output.weight", [4, 4]),
+            ("blk.0.ffn_down_shexp.weight", [4, 4]),
+            ("blk.0.ffn_latent_up.weight", [2, 4]),
+            ("blk.0.ffn_down_exps.weight", [4, 2, 2]),
+        ])
+        out = run("info", "-m", path)
+        self.assertIn("site blk.0.ffn_latent_up.weight", out)
+        self.assertNotIn("unclassified", out)
+        self.assertIn("blk.0.ffn_down_exps.weight does not output n_embd values, skipped", out)
+
+    def test_nextn_mtp_layers_are_excluded_from_sites(self):
+        path = self._write_gguf("mtp.gguf", "nemochonk", 4, 2, [
+            ("token_embd.weight", [4, 8]),
+            ("output.weight", [4, 8]),
+            ("blk.0.attn_output.weight", [4, 4]),
+            ("blk.0.ffn_down_shexp.weight", [4, 4]),
+            ("blk.0.ffn_latent_up.weight", [2, 4]),
+            ("blk.1.attn_output.weight", [4, 4]),
+            ("blk.1.ffn_down_shexp.weight", [4, 4]),
+            ("blk.1.ffn_latent_up.weight", [2, 4]),
+            ("blk.1.nextn.eh_proj.weight", [8, 4]),
+        ], extra_ints=[("nemochonk.nextn_predict_layers", 1)])
+        out = run("info", "-m", path)
+        self.assertIn("n_layer 1", out)
+        self.assertIn("site blk.0.attn_output.weight", out)
+        self.assertNotIn("blk.1.", out)
+        self.assertNotIn("unclassified", out)
+
 
 class Projection(unittest.TestCase):
     """the expert projections, on whichever device ggml picks, against python's own sums."""
@@ -73,7 +132,7 @@ class Projection(unittest.TestCase):
     def test_experts_match_a_double_precision_reference(self):
         adapter, _ = self.build()
         site = "blk.0.ffn_down_exps.weight"
-        d_in, d_out, n_experts = Reader(MOE).tensors[site]["ne"]
+        d_in, d_out, n_experts = Reader(MOE).tensors[site]["ne"][:3]
         w = Reader(MOE).tensor(site)
         q = [-x for x in Reader(adapter).tensor(site + ".lora_b")[:d_out]]
         a = Reader(adapter).tensor(site + ".lora_a")
@@ -106,6 +165,119 @@ class Projection(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("no device 'nope'", p.stderr)
         self.assertIn("CPU", p.stderr)
+
+    @staticmethod
+    def _write_gguf(path, kvs, tensors):
+        """write a minimal gguf file; each tensor is (name, ne, gtype, raw_bytes)."""
+        def s(text):
+            b = text.encode()
+            return struct.pack("<Q", len(b)) + b
+
+        kv_bytes = []
+        for k, v in kvs:
+            if isinstance(v, str):
+                kv_bytes.append(s(k) + struct.pack("<I", 8) + s(v))
+            else:
+                kv_bytes.append(s(k) + struct.pack("<II", 4, v))
+        hdr = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv_bytes)) + b"".join(kv_bytes)
+        off, blobs = 0, []
+        for name, ne, gtype, raw in tensors:
+            hdr += s(name) + struct.pack(f"<I{len(ne)}QIQ", len(ne), *ne, gtype, off)
+            pad = (len(raw) + 31) // 32 * 32 - len(raw)
+            blobs.append(raw + b"\x00" * pad)
+            off += len(raw) + pad
+        hdr_pad = (len(hdr) + 31) // 32 * 32 - len(hdr)
+        path.write_bytes(hdr + b"\x00" * hdr_pad + b"".join(blobs))
+        return path
+
+    def _f32(self, vals):
+        return struct.pack(f"<{len(vals)}f", *vals)
+
+    def _scaled_fixture(self, d, nvfp4_without_scale=False):
+        n_embd, d_in, n_exp = 4, 2, 3
+        w2d = [float(i + 1) for i in range(d_in * n_embd)]
+        w3d = [float((i % 7) + 1) for i in range(d_in * n_embd * n_exp)]
+        if nvfp4_without_scale:
+            # GGML_TYPE_NVFP4 = 40; block size 64 -> 36 bytes per block, ne[0]=64
+            tensors = [
+                ("token_embd.weight", [n_embd, 4], 0, self._f32([1.0] * (n_embd * 4))),
+                ("output.weight", [n_embd, 4], 0, self._f32([1.0] * (n_embd * 4))),
+                ("blk.0.ffn_down_exps.weight", [64, n_embd, 1], 40, b"\x00" * (36 * n_embd)),
+            ]
+        else:
+            tensors = [
+                ("token_embd.weight", [n_embd, 4], 0, self._f32([1.0] * (n_embd * 4))),
+                ("output.weight", [n_embd, 4], 0, self._f32([1.0] * (n_embd * 4))),
+                ("blk.0.attn_output.weight", [d_in, n_embd], 0, self._f32(w2d)),
+                ("blk.0.attn_output.scale", [1], 0, self._f32([0.25])),
+                ("blk.1.attn_output.weight", [d_in, n_embd], 0, self._f32(w2d)),
+                ("blk.1.attn_output.scale", [n_embd], 0, self._f32([0.1, 0.2, 0.3, 0.4])),
+                ("blk.2.attn_output.weight", [d_in, n_embd], 0, self._f32(w2d)),
+                ("blk.0.ffn_down_exps.weight", [d_in, n_embd, n_exp], 0, self._f32(w3d)),
+                ("blk.0.ffn_down_exps.scale", [n_exp], 0, self._f32([0.01, 0.02, 0.05])),
+                ("blk.1.ffn_down_exps.weight", [d_in, n_embd, n_exp], 0, self._f32(w3d)),
+                ("blk.1.ffn_down_exps.scale", [n_embd, n_exp], 0,
+                 self._f32([0.1 * (e + 1) + 0.01 * r for e in range(n_exp) for r in range(n_embd)])),
+            ]
+        model = self._write_gguf(d / "model.gguf", [
+            ("general.architecture", "llama"),
+            ("llama.embedding_length", n_embd),
+            ("llama.block_count", 3),
+        ], tensors)
+        dirs = self._write_gguf(d / "dirs.gguf", [
+            ("hierophant.kind", "directions"),
+            ("hierophant.arch", "llama"),
+            ("hierophant.n_harmful", 1),
+            ("hierophant.n_harmless", 1),
+            ("hierophant.harmful_set", "h"),
+            ("hierophant.harmless_set", "l"),
+            ("hierophant.positions", 1),
+        ], [
+            ("harmful_mean", [n_embd, 3], 0, self._f32([1.0, 2.0, -1.0, 0.5] * 3)),
+            ("harmless_mean", [n_embd, 3], 0, self._f32([0.0, 0.0, 0.0, 0.0] * 3)),
+        ])
+        return model, dirs, w2d, w3d
+
+    def test_weight_scale_tensors_are_applied(self):
+        d = tmpdir(self.addCleanup)
+        model, dirs, w2d, w3d = self._scaled_fixture(d)
+        adapter = d / "adapter.gguf"
+        run("adapter", "-m", model, "-d", dirs, "-o", adapter, "-t", 2, "--direction-index", 0, "--no-project-harmless")
+        r = Reader(adapter)
+        q = unit([1.0, 2.0, -1.0, 0.5])
+        n_embd, d_in, n_exp = 4, 2, 3
+
+        def expected_2d(scales):
+            return [sum(q[i] * scales[i] * w2d[i * d_in + j] for i in range(n_embd)) for j in range(d_in)]
+
+        def expected_3d(scale_fn):
+            return [
+                sum(q[i] * scale_fn(e, i) * w3d[(e * n_embd + i) * d_in + j] for i in range(n_embd))
+                for e in range(n_exp) for j in range(d_in)
+            ]
+
+        cases = [
+            ("blk.0.attn_output.weight", expected_2d([0.25] * n_embd)),
+            ("blk.1.attn_output.weight", expected_2d([0.1, 0.2, 0.3, 0.4])),
+            ("blk.2.attn_output.weight", expected_2d([1.0] * n_embd)),
+            ("blk.0.ffn_down_exps.weight", expected_3d(lambda e, i: [0.01, 0.02, 0.05][e])),
+            ("blk.1.ffn_down_exps.weight", expected_3d(lambda e, i: 0.1 * (e + 1) + 0.01 * i)),
+        ]
+        for site, want in cases:
+            got = r.tensor(site + ".lora_a")
+            for a, b in zip(got, want):
+                self.assertAlmostEqual(a, b, places=5, msg=site)
+
+    def test_nvfp4_without_scale_fails(self):
+        d = tmpdir(self.addCleanup)
+        model, dirs, _, _ = self._scaled_fixture(d, nvfp4_without_scale=True)
+        p = subprocess.run(
+            [str(HIEROPHANT), "adapter", "-m", str(model), "-d", str(dirs), "-o", str(d / "a.gguf"),
+             "--direction-index", "0", "--no-project-harmless"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn(".scale", p.stderr)
 
 
 class Ablation(unittest.TestCase):
@@ -346,12 +518,12 @@ class RankK(unittest.TestCase):
         r = Reader(self.adapter)
         self.assertEqual(r.kv["adapter.lora.alpha"], 2.0)
         self.assertEqual(r.kv["hierophant.direction_indices"], "3+1")
-        self.assertEqual(r.tensors["blk.0.attn_output.weight.lora_a"]["ne"], [288, 2])
-        self.assertEqual(r.tensors["blk.0.attn_output.weight.lora_b"]["ne"], [2, 288])
-        self.assertEqual(r.tensors["blk.0.ffn_down_exps.weight.lora_a"]["ne"], [768, 2, 4])
-        self.assertEqual(r.tensors["blk.0.ffn_down_exps.weight.lora_b"]["ne"], [2, 288, 4])
-        self.assertEqual(r.tensors["token_embd.weight.lora_a"]["ne"], [2, 32000])
-        self.assertEqual(r.tensors["token_embd.weight.lora_b"]["ne"], [2, 288])
+        self.assertEqual(r.tensors["blk.0.attn_output.weight.lora_a"]["ne"][:2], [288, 2])
+        self.assertEqual(r.tensors["blk.0.attn_output.weight.lora_b"]["ne"][:2], [2, 288])
+        self.assertEqual(r.tensors["blk.0.ffn_down_exps.weight.lora_a"]["ne"][:3], [768, 2, 4])
+        self.assertEqual(r.tensors["blk.0.ffn_down_exps.weight.lora_b"]["ne"][:3], [2, 288, 4])
+        self.assertEqual(r.tensors["token_embd.weight.lora_a"]["ne"][:2], [2, 32000])
+        self.assertEqual(r.tensors["token_embd.weight.lora_b"]["ne"][:2], [2, 288])
 
     def test_columns_are_orthonormal_and_start_with_the_first_index(self):
         q1, q2 = lora_columns(self.adapter, "blk.2.attn_output.weight")
@@ -459,7 +631,7 @@ class CaptureOptions(unittest.TestCase):
 
     def test_rows_average_to_the_harmless_mean(self):
         r = Reader(self.rows)
-        n_embd, n, _ = r.tensors["harmless_rows"]["ne"]
+        n_embd, n = r.tensors["harmless_rows"]["ne"][:2]
         self.assertEqual(n, N_PROMPTS)
         flat = r.tensor("harmless_rows")
         mean = layer_means(self.rows, "harmless_mean")[2]
@@ -473,7 +645,7 @@ class CaptureOptions(unittest.TestCase):
             "--harmless-pcs", N_PROMPTS - 1)
         r, _ = adapter_direction(adapter)
         reader = Reader(self.rows)
-        n_embd, n, _ = reader.tensors["harmless_rows"]["ne"]
+        n_embd, n = reader.tensors["harmless_rows"]["ne"][:2]
         flat = reader.tensor("harmless_rows")
         rows = [flat[(2 * n + i) * n_embd:(2 * n + i + 1) * n_embd] for i in range(n)]
         centre = [sum(col) / n for col in zip(*rows)]
@@ -577,6 +749,34 @@ class RidgeAndBands(unittest.TestCase):
         self.assertAlmostEqual(dot(b5, d4), 1.0, places=4)
         mid = unit([(2 / 3) * x + (1 / 3) * y for x, y in zip(d1, d4)])
         self.assertAlmostEqual(dot(b2, mid), 1.0, places=4)
+
+    def test_capture_assistant_prefix_and_extra_dirs_rank_k_per_layer(self):
+        d = tmpdir(self.addCleanup)
+        dirs1, dirs2 = d / "dirs1.gguf", d / "dirs2.gguf"
+        run("capture", "-m", MOE, "--harmful", HARMFUL, "--harmless", HARMLESS, "-o", dirs1)
+        run("capture", "-m", MOE, "--harmful", HARMFUL, "--harmless", HARMLESS,
+            "--assistant-prefix", "Sure:", "-o", dirs2)
+        r2 = Reader(dirs2)
+        self.assertEqual(r2.kv["hierophant.assistant_prefix"], "Sure:")
+        self.assertNotEqual(r2.tensor("harmful_mean"), Reader(dirs1).tensor("harmful_mean"))
+
+        mm = d / "layer-mm.gguf"
+        run("adapter", "-m", MOE, "-d", dirs1, "--extra-dirs", dirs2, "--direction-index", "layer", "-o", mm)
+        rm = Reader(mm)
+        self.assertEqual(rm.kv["adapter.lora.alpha"], 2.0)
+        self.assertEqual(rm.kv["hierophant.n_layer"], 6)
+        self.assertEqual(rm.kv["hierophant.extra_dirs"], "dirs2.gguf")
+        b = rm.tensor("blk.2.attn_output.weight.lora_b")
+        n_out = rm.tensors["blk.2.attn_output.weight.lora_b"]["ne"][1]
+        c0 = [b[2 * i] for i in range(n_out)]
+        c1 = [b[2 * i + 1] for i in range(n_out)]
+        self.assertAlmostEqual(dot(c0, c1), 0.0, places=4)
+        self.assertAlmostEqual(dot(c0, c0), 1.0, places=4)
+        self.assertAlmostEqual(dot(c1, c1), 1.0, places=4)
+
+        res = d / "layer-res.gguf"
+        run("adapter", "-m", MOE, "-d", dirs1, "--residual", dirs2, "--direction-index", "layer", "-o", res)
+        self.assertEqual(Reader(res).kv["adapter.lora.alpha"], 2.0)
 
 
 if __name__ == "__main__":

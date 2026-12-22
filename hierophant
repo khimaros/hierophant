@@ -13,6 +13,7 @@ sys.path.insert(0, str(SCRIPTS))
 from hierophant_config import (
     ConfigError,
     config_of_repo,
+    hierophant_version,
     init,
     load_configs,
     load_machine,
@@ -203,6 +204,9 @@ def main(argv):
         fail("no command given")
     if argv[0] in ("help", "-h", "--help"):
         print(USAGE, end="")
+        return
+    if argv[0] in ("-V", "--version"):
+        print(f"hierophant {hierophant_version(ROOT)}")
         return
     try:
         run(argv)

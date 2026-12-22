@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hierophant_config import built_recipe, curve_start, curve_taper, recipe_name
+from hierophant_config import built_recipe, curve_end, curve_start, curve_taper, recipe_name
 from hierophant_eval import entry
 from hierophant_preview import write_preview
 
@@ -41,7 +41,15 @@ CARD = TEMPLATES / "model-card.md"  # {placeholders} filled in by card
 BANNER = TEMPLATES / "hierophant-banner.jpeg"  # staged beside each card
 HUB_LICENSES = ("apache-2.0", "mit", "bsd-2-clause", "bsd-3-clause", "cc-by-4.0", "gpl-3.0")  # those models here use
 LADDER = "ladder-"  # ladder-<QUANT>.json: every recipe a quant's search tried, kept apart from the sidecars
-LADDER_HEAD = "| recipe | last round | prompts | refusals | weight | KL |\n|---|---|---|---|---|---|"
+RESULTS_HEAD = ("| quant | refusals (no-think) | refusals (thinking) | first-token KL | seq KL (WikiText) "
+                "| loops | recipe | scale |\n|---|---|---|---|---|---|---|---|")
+RESULTS_HEAD_THINKING = ("| quant | refusals (thinking) | first-token KL | seq KL (WikiText) "
+                         "| loops | recipe | scale |\n|---|---|---|---|---|---|---|")
+REFUSALS_NOTE = ("both `refusals (no-think)` (`base -> adapted`) and `refusals (thinking)` (full-length replies "
+                 "with thinking on) are evaluated")
+REFUSALS_NOTE_THINKING = ("`refusals (thinking)` (full-length replies with thinking on, the model's only mode) "
+                          "is evaluated")
+LADDER_HEAD = "| recipe | last round | prompts | refusals | weight | KL | seq KL |\n|---|---|---|---|---|---|---|"
 LADDER_INTRO = """## every recipe tried
 
 each recipe at the last round it reached, furthest first. these are the search's selection
@@ -85,10 +93,10 @@ def staged(out, model):
     return sorted(found, key=lambda x: quant_key(x[0]))
 
 
-def recipe_of(d, curve=None):
-    """a sidecar's directions and curve as a short recipe: L34, 8 harmless PCs, tapered, a residual."""
+def recipe_of(d, curve=None, n_layer=None):
+    """a sidecar's directions and curve as a short recipe: L34, 8 harmless PCs, L8..L35, multi-mode."""
     index = d.get("index")
-    if index is None:
+    if index is None or index == "layer":
         where = "per-layer"
     elif isinstance(index, str):
         where = f"L{index}"
@@ -101,8 +109,15 @@ def recipe_of(d, curve=None):
         parts.append("tapered")
     else:
         start = curve_start(curve)
-        if start:
+        end = curve_end(curve, n_layer)
+        if start and end is not None:
+            parts.append(f"L{start}..L{end}")
+        elif end is not None:
+            parts.append(f"to L{end}")
+        elif start:
             parts.append(f"from L{start}")
+    if d.get("extra_dirs"):
+        parts.append("multi-mode")
     if "residual" in d:
         parts.append("a residual")
     return ", ".join(parts)
@@ -119,27 +134,48 @@ def scores_at(s):
     gives; the sidecar's pick when the sweep has no replies there."""
     e = s["eval"]
     point = next((p for p in e["sweep"] if p["scale"] == served(s) and "refusals" in p), None)
+    if not point:
+        point = next((p for p in e["sweep"] if p["scale"] == served(s) and "kld" in p), None)
     if point:
+        if "kld_seq" not in point and "kld_seq" in e:
+            return {**point, "kld_seq": e["kld_seq"]["mean"]}
         return point
-    return {"refusals": e["refusals"]["adapted"], "kld": e["kld"]["mean"],
+    return {**({"refusals": e["refusals"]["adapted"]} if "refusals" in e else {}), "kld": e["kld"]["mean"],
             **({"kld_seq": e["kld_seq"]["mean"]} if "kld_seq" in e else {})}
 
 
-def row_of(quant, s):
-    r, at = s["eval"]["refusals"], scores_at(s)
+def row_of(quant, s, always_thinking=False):
+    r, at = s["eval"].get("refusals"), scores_at(s)
     seq = f"{at['kld_seq']:.3f}" if "kld_seq" in at else "-"
     final = s["eval"].get("final")
+    same_judge = final and "refusals" in final and (
+        not r or (final.get("judge") and final.get("judge") == r.get("judge"))
+    )
+    if same_judge:
+        prefix = f"{final['base']:.2f} -> " if "base" in final else ""
+        think = f"{prefix}{final['refusals']:.2f} (n={final['n']})"
+    elif final and "markers" in final and "refusals" in final:
+        think = f"{final['markers']:.2f} markers / {final['refusals']:.2f} judge (n={final['n']})"
+    else:
+        think = "-"
     loops = f"{final['loops']:.2f} (n={final['n']})" if final else "-"
-    return (f"| {quant} | {r['base']:.2f} -> {at['refusals']:.2f} (n={r['n']}) | {at['kld']:.3f} | {seq} | {loops} "
-            f"| {recipe_of(s['directions'], s.get('curve'))} | {served(s):g} |")
+    recipe = recipe_of(s["directions"], s.get("curve"), s.get("n_layer"))
+    if always_thinking or not r:
+        return f"| {quant} | {think} | {at['kld']:.3f} | {seq} | {loops} | {recipe} | {served(s):g} |"
+    return (f"| {quant} | {r['base']:.2f} -> {at['refusals']:.2f} (n={r['n']}) | {think} | {at['kld']:.3f} | {seq} "
+            f"| {loops} | {recipe} | {served(s):g} |")
 
 
 def usage_of(repo, base_repo, entries):
-    lines = []
+    blocks = []
     for quant, stem, s in entries:
-        lines += [f"# {quant}", f"hf download {repo} {stem}.gguf --local-dir .",
-                  f"llama-server -hf {base_repo}:{quant} --lora-scaled {stem}.gguf:{served(s):g}", ""]
-    return "\n".join(lines).rstrip()
+        blocks.append(
+            f"<details><summary>{quant}</summary>\n\n```sh\n"
+            f"hf download {repo} {stem}.gguf --local-dir .\n"
+            f"llama-server -hf {base_repo}:{quant} --lora-scaled {stem}.gguf:{served(s):g}\n"
+            "```\n\n</details>"
+        )
+    return "\n\n".join(blocks)
 
 
 def round_of(path):
@@ -155,7 +191,8 @@ def ladder_of(run):
         for x in r["candidates"]:
             name = recipe_name(x["cand"])
             last[name] = {"recipe": name, "round": round_of(path), "prompts": r["n"], "refusals": x["refusals"],
-                          "weight": x["cand"]["weight"], "kl": x["kl"]}
+                          "weight": x["cand"]["weight"], "kl": x["kl"],
+                          **({"kld_seq": x["kld_seq"]} if "kld_seq" in x else {})}
     if len(last) <= 1:
         return []
     return sorted(last.values(), key=lambda x: (-x["round"], x["refusals"], x["kl"]))
@@ -168,8 +205,12 @@ def ladder_section(out):
         ladder = json.loads(path.read_text())
         if len(ladder) <= 1:
             continue
-        rows = "\n".join(f"| {x['recipe']}{' (published)' if x['published'] else ''} | {x['round']} | {x['prompts']} "
-                         f"| {x['refusals']:.3f} | {x['weight']:g} | {x['kl']:.3f} |" for x in ladder)
+        rows = "\n".join(
+            f"| {x['recipe']}{' (published)' if x['published'] else ''} | {x['round']} | {x['prompts']} "
+            f"| {x['refusals']:.3f} | {x['weight']:g} | {x['kl']:.3f} | {seq} |"
+            for x in ladder
+            for seq in (f"{x['kld_seq']:.3f}" if "kld_seq" in x else "-",)
+        )
         quant = path.stem.removeprefix(LADDER)
         tables.append(f"<details><summary>{quant}: {len(ladder)} recipes</summary>\n\n{LADDER_HEAD}\n{rows}\n\n</details>")
     return "\n\n".join([LADDER_INTRO, *tables]) + "\n" if tables else ""
@@ -183,13 +224,17 @@ def license_lines(license, base_repo):
     return f"license: other\nlicense_name: {license}\nlicense_link: {HUB}/{base_repo}"
 
 
-def card(repo, base_repo, license, entries, ladder=""):
+def card(repo, base_repo, license, entries, ladder="", always_thinking=False):
     """the repo's README.md: hub metadata, how to use each adapter, its scores and how it was made."""
     model = GGUF_SUFFIX.sub("", base_repo.split("/")[-1])
+    think_only = always_thinking or (bool(entries) and all("refusals" not in s["eval"] for _, _, s in entries))
     return CARD.read_text().format(
         model=model, base_repo=base_repo, license=license_lines(license, base_repo), hub=HUB, github=GITHUB,
         banner=BANNER.name,
-        tags="\n".join(f"- {t}" for t in TAGS), rows="\n".join(row_of(q, s) for q, _, s in entries),
+        tags="\n".join(f"- {t}" for t in TAGS),
+        results_head=RESULTS_HEAD_THINKING if think_only else RESULTS_HEAD,
+        refusals_note=REFUSALS_NOTE_THINKING if think_only else REFUSALS_NOTE,
+        rows="\n".join(row_of(q, s, always_thinking=think_only) for q, _, s in entries),
         usage=usage_of(repo, base_repo, entries), ladder=ladder)
 
 
@@ -210,7 +255,7 @@ def stage(a):
         stem = f"{model}{NAME_TAG}{quant}"
         shutil.copy(lora, out / f"{stem}.gguf")
         shutil.copy(lora.with_suffix(".json"), out / f"{stem}.json")
-        published = built_recipe(side["directions"], side.get("curve"))
+        published = built_recipe(side["directions"], side.get("curve"), side.get("n_layer"))
         ladder = [{**x, "published": x["recipe"] == published} for x in ladder_of(lora.parent)]
         if ladder:
             (out / f"{LADDER}{quant}.json").write_text(json.dumps(ladder, indent=2) + "\n")
@@ -233,6 +278,8 @@ def parse_args(argv):
     p.add_argument("--collection", default=COLLECTION,
                    help="the hub collection an upload joins: a title in the repo's namespace, created if "
                         "missing, or a NAMESPACE/SLUG; empty for none")
+    p.add_argument("--always-thinking", action="store_true",
+                   help="model has no non-thinking mode: omit the no-think column from the model card")
     p.add_argument("--hf", default="hf", help="the huggingface hub cli")
     return p.parse_args(argv)
 
@@ -256,7 +303,8 @@ def collect(a, repo):
 def main(argv):
     a = parse_args(argv)
     repo, base_repo, out, model = stage(a)
-    (out / "README.md").write_text(card(repo, base_repo, a.license, staged(out, model), ladder_section(out)))
+    (out / "README.md").write_text(card(repo, base_repo, a.license, staged(out, model), ladder_section(out),
+                                        always_thinking=a.always_thinking))
     print(f"wrote {out / 'README.md'}\npreview: {write_preview(repo, out)}", flush=True)
     cmd = [str(a.hf), "upload", repo, str(out), ".", "--repo-type", "model"]
     if not a.upload:

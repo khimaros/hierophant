@@ -28,9 +28,10 @@ h1, h2 { border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; }
 
 
 def inline(text):
-    """a line's images, links and code, with everything else escaped."""
+    """a line's images, links, bold and code, with everything else escaped."""
     out = html.escape(text, quote=False)
     out = re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
+    out = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", out)
     out = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", r'<img alt="\1" src="\2">', out)
     return re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', out)
 

@@ -7,24 +7,26 @@
 #include <cmath>
 #include <cstring>
 
-static const char * KV_KIND       = "hierophant.kind";
-static const char * KV_ARCH       = "hierophant.arch";
-static const char * KV_N_HARMFUL  = "hierophant.n_harmful";
-static const char * KV_N_HARMLESS = "hierophant.n_harmless";
-static const char * KV_HARMFUL    = "hierophant.harmful_set";
-static const char * KV_HARMLESS   = "hierophant.harmless_set";
-static const char * KV_POSITIONS  = "hierophant.positions";
-static const char * KV_THINK      = "hierophant.think";
-static const char * KV_LORA       = "hierophant.capture_lora";
-static const char * KV_LORA_SCALE = "hierophant.capture_lora_scale";
-static const char * KIND          = "directions";
-static const char * T_HARMFUL     = "harmful_mean";
-static const char * T_HARMLESS    = "harmless_mean";
-static const char * T_ROWS        = "harmless_rows";
-static const int    PCA_ITERS     = 200;
+static const char * KV_KIND             = "hierophant.kind";
+static const char * KV_ARCH             = "hierophant.arch";
+static const char * KV_N_HARMFUL        = "hierophant.n_harmful";
+static const char * KV_N_HARMLESS       = "hierophant.n_harmless";
+static const char * KV_HARMFUL          = "hierophant.harmful_set";
+static const char * KV_HARMLESS         = "hierophant.harmless_set";
+static const char * KV_POSITIONS        = "hierophant.positions";
+static const char * KV_THINK            = "hierophant.think";
+static const char * KV_LORA             = "hierophant.capture_lora";
+static const char * KV_LORA_SCALE       = "hierophant.capture_lora_scale";
+static const char * KV_REASONING_EFFORT = "hierophant.reasoning_effort";
+static const char * KV_ASSISTANT_PREFIX = "hierophant.assistant_prefix";
+static const char * KIND                = "directions";
+static const char * T_HARMFUL           = "harmful_mean";
+static const char * T_HARMLESS          = "harmless_mean";
+static const char * T_ROWS              = "harmless_rows";
+static const int    PCA_ITERS           = 200;
 // a basis vector left with less than this norm after removing the earlier
 // ones adds nothing and is dropped.
-static const double NEGLIGIBLE    = 1e-6;
+static const double NEGLIGIBLE          = 1e-6;
 
 void normalize(std::vector<float> & v) {
     double n = 0;
@@ -56,6 +58,12 @@ void directions::save(const std::string & path) const {
     gguf_set_val_bool(g, KV_THINK, think);
     gguf_set_val_str(g, KV_LORA, lora.c_str());
     gguf_set_val_f32(g, KV_LORA_SCALE, (float) lora_scale);
+    if (!reasoning_effort.empty()) {
+        gguf_set_val_str(g, KV_REASONING_EFFORT, reasoning_effort.c_str());
+    }
+    if (!assistant_prefix.empty()) {
+        gguf_set_val_str(g, KV_ASSISTANT_PREFIX, assistant_prefix.c_str());
+    }
     if (!harmless_rows.empty()) {
         // f16 halves what is the bulk of the file; the rows only steer which directions to avoid.
         ggml_tensor * t = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_embd, n_harmless, n_layer);
@@ -107,6 +115,8 @@ directions directions::load(const std::string & path) {
     d.think        = gguf_find_key(g, KV_THINK) >= 0 && gguf_get_val_bool(g, gguf_find_key(g, KV_THINK));
     d.lora         = str(KV_LORA);
     d.lora_scale   = gguf_find_key(g, KV_LORA_SCALE) < 0 ? 0.0 : gguf_get_val_f32(g, gguf_find_key(g, KV_LORA_SCALE));
+    d.reasoning_effort = str(KV_REASONING_EFFORT);
+    d.assistant_prefix = str(KV_ASSISTANT_PREFIX);
     if (const ggml_tensor * rows = ggml_get_tensor(ctx, T_ROWS)) {
         d.harmless_rows.resize(ggml_nelements(rows));
         ggml_fp16_to_fp32_row((const ggml_fp16_t *) rows->data, d.harmless_rows.data(), ggml_nelements(rows));

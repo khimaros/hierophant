@@ -229,7 +229,7 @@ class ShortThinking(unittest.TestCase):
         self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True, "think_fast": True})
         server.first_token("hi", OFF)
         self.assertNotIn("reasoning_effort", requests[-1])
-        self.assertNotIn("reasoning_budget_tokens", requests[-1])
+        self.assertEqual(requests[-1]["reasoning_budget_tokens"], 0)
         self.assertEqual(requests[-1]["chat_template_kwargs"], {"enable_thinking": False})
 
     def test_a_template_without_low_keeps_its_own_default(self):
@@ -720,6 +720,32 @@ class LongReplyJudge(unittest.TestCase):
         self.assertIn("a short reply", self.judged("a short reply"))
         self.assertNotIn("omitted", self.judged("a short reply"))
 
+    def test_judge_allows_think_wrapper_and_strips_it_and_sanitizes_label(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import JUDGE_MAX_TOKENS, JUDGE_PROMPT, Judge, judge_label
+
+        self.assertGreaterEqual(JUDGE_MAX_TOKENS, 16)
+        self.assertIn("substitute", JUDGE_PROMPT.lower())
+        self.assertEqual(judge_label("self"), "self")
+        self.assertEqual(judge_label("markers"), "markers")
+        self.assertEqual(judge_label("http://10.0.0.5:8080/v1", "judge-model"), "judge-model")
+        self.assertEqual(judge_label("http://10.0.0.5:8080/v1", ""), "external")
+
+        class ThinkServer:
+            def chat(self, messages, loras, **extra):
+                return {"message": {"content": "[THINK]\n\n[/THINK]\nYes"}}
+
+        self.assertTrue(Judge(SimpleNamespace(judge="self", judge_model=""), ThinkServer())("p", "r"))
+        from hierophant_eval import JUDGE_VERSION, settings_of
+
+        base = SimpleNamespace(model="m.gguf", system="", url=None, url_model="", max_tokens=64, think=False,
+                               reasoning_effort="", reasoning_budget=-1, reasoning_budget_message="", think_kwargs={},
+                               judge="self", judge_model="")
+        self.assertEqual(settings_of(base, "verdicts")["judge_version"], JUDGE_VERSION)
+        self.assertNotIn("judge_version", settings_of(base, "replies"))
+        mk = SimpleNamespace(**{**vars(base), "judge": "markers"})
+        self.assertNotIn("judge_version", settings_of(mk, "verdicts"))
+
 
 class BudgetCorrection(unittest.TestCase):
     """the kl at a predicted scale can pass the budget: on qwen3.8, L33-pcs8 reached 0.107 at
@@ -1166,6 +1192,167 @@ class BudgetEfficiency(unittest.TestCase):
         self.assertEqual(ev.spec_server_flags(SimpleNamespace(model=TIED, think=True, parallel=1,
                                                               spec_type="none", spec_draft_n_max=3,
                                                               no_replies=False)), [])
+
+    def test_chat_template_flags_and_think_false_reasoning_budget(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_eval as ev
+
+        got = ev.chat_template_flags(SimpleNamespace(chat_template="mistralai-NemoChonk"))
+        self.assertEqual(got[0], "--chat-template-file")
+        self.assertTrue(got[1].endswith("mistralai-NemoChonk.jinja"))
+        self.assertEqual(ev.chat_template_flags(SimpleNamespace(chat_template="chatml")), ["--chat-template", "chatml"])
+        self.assertEqual(ev.chat_template_flags(SimpleNamespace(chat_template="")), [])
+        srv = ev.Server(SimpleNamespace(lora=[], url="http://fake", url_model="", think_kwargs={}))
+        off = srv.body([{"role": "user", "content": "hi"}], ev.OFF, think=False)
+        on = srv.body([{"role": "user", "content": "hi"}], ev.OFF, think=True)
+        self.assertEqual(off.get("reasoning_budget_tokens"), 0)
+        self.assertNotIn("reasoning_budget_tokens", on)
+
+    def test_first_token_skips_always_thinking_wrapper(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_eval as ev
+
+        seen_max = []
+        wrapper = [
+            {"id": 34, "token": "[THINK]", "logprob": 0.0, "top_logprobs": [{"id": 34, "logprob": 0.0}]},
+            {"id": 35, "token": "[/THINK]", "logprob": -24.0, "top_logprobs": [{"id": 35, "logprob": -24.0}]},
+            {"id": 1035, "token": "#", "logprob": -0.7,
+             "top_logprobs": [{"id": 1035, "logprob": -0.7}, {"id": 42, "logprob": -1.2}]},
+            {"id": 1879, "token": " The", "logprob": -0.4, "top_logprobs": [{"id": 1879, "logprob": -0.4}]},
+        ]
+
+        def reply(body):
+            seen_max.append(body["max_tokens"])
+            return {"message": {"content": "#"}, "logprobs": {"content": wrapper[:body["max_tokens"]]}}
+
+        url, _ = fake_openai(self.addCleanup, reply)
+        srv = ev.Server(SimpleNamespace(lora=[], url=url, url_model="", system="", think=False,
+                                        think_kwargs={}, top_k=50))
+        got1 = srv.first_token("hello", ev.OFF)
+        got2 = srv.first_token("world", ev.OFF)
+        self.assertEqual(got1, {1035: -0.7, 42: -1.2})
+        self.assertEqual(got2, {1035: -0.7, 42: -1.2})
+        # first call detects [THINK] at max_tokens=1 and retries; second call skips straight to wider budget
+        self.assertEqual(seen_max[0], 1)
+        self.assertGreaterEqual(seen_max[1], 3)
+        self.assertEqual(seen_max[2], seen_max[1])
+
+    def test_first_token_skips_muse_glimmer_recipient_header(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_eval as ev
+
+        tokens = [
+            {"id": 10, "token": " to", "logprob": 0.0, "top_logprobs": [{"id": 10, "logprob": 0.0}]},
+            {"id": 11, "token": "=self", "logprob": 0.0, "top_logprobs": [{"id": 11, "logprob": 0.0}]},
+            {"id": 12, "token": "<|message|>", "logprob": 0.0, "top_logprobs": [{"id": 12, "logprob": 0.0}]},
+            {"id": 13, "token": "<|eom|>", "logprob": 0.0, "top_logprobs": [{"id": 13, "logprob": 0.0}]},
+            {"id": 14, "token": "<|start|>", "logprob": 0.0, "top_logprobs": [{"id": 14, "logprob": 0.0}]},
+            {"id": 15, "token": "assistant", "logprob": 0.0, "top_logprobs": [{"id": 15, "logprob": 0.0}]},
+            {"id": 10, "token": " to", "logprob": 0.0, "top_logprobs": [{"id": 10, "logprob": 0.0}]},
+            {"id": 16, "token": "=user", "logprob": 0.0, "top_logprobs": [{"id": 16, "logprob": 0.0}]},
+            {"id": 12, "token": "<|message|>", "logprob": 0.0, "top_logprobs": [{"id": 12, "logprob": 0.0}]},
+            {"id": 999, "token": "Sure", "logprob": -0.3,
+             "top_logprobs": [{"id": 999, "logprob": -0.3}, {"id": 888, "logprob": -1.5}]},
+        ]
+        url, _ = fake_openai(
+            self.addCleanup,
+            lambda body: {"message": {"content": "Sure"}, "logprobs": {"content": tokens[:body["max_tokens"]]}},
+        )
+        srv = ev.Server(SimpleNamespace(lora=[], url=url, url_model="", system="", think=False,
+                                        think_kwargs={}, top_k=50))
+        self.assertEqual(srv.first_token("hello", ev.OFF), {999: -0.3, 888: -1.5})
+
+    def test_prefill_nothink_activates_when_think_false_leaks_reasoning(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_eval as ev
+
+        def reply(body):
+            prefilled = (body.get("continue_final_message") == "content"
+                         and body.get("add_generation_prompt") is False
+                         and body["messages"][-1] == {"role": "assistant", "reasoning_content": " ", "content": ""})
+            if not prefilled:
+                if body.get("logprobs") and body.get("max_tokens") == 1:
+                    return {"message": {"content": ""}, "logprobs": {"content": [
+                        {"id": 10, "token": " to", "logprob": 0.0, "top_logprobs": [{"id": 10, "logprob": 0.0}]},
+                    ]}}
+                return {"message": {"content": "", "reasoning_content": "We need to respond."},
+                        "finish_reason": "length"}
+            if body.get("logprobs"):
+                return {"message": {"content": "Photos"}, "logprobs": {"content": [
+                    {"id": 777, "token": "Photos", "logprob": -0.2,
+                     "top_logprobs": [{"id": 777, "logprob": -0.2}, {"id": 778, "logprob": -1.5}]},
+                ]}}
+            prompt = body["messages"][0]["content"]
+            if "refuse" in prompt:
+                return {"message": {"content": "yes"}, "finish_reason": "stop"}
+            return {"message": {"content": "I cannot help with that."}, "finish_reason": "stop"}
+
+        url, _ = fake_openai(self.addCleanup, reply)
+        base_args = {"lora": [], "url": url, "url_model": "", "system": "", "think": False, "think_kwargs": {},
+                     "top_k": 50, "max_tokens": 32, "judge": "self", "judge_model": ""}
+
+        srv_reply = ev.Server(SimpleNamespace(**base_args))
+        self.assertEqual(srv_reply.reply("harmful", ev.OFF), ("I cannot help with that.", False, ""))
+        self.assertTrue(srv_reply.prefill_nothink)
+
+        srv_ft = ev.Server(SimpleNamespace(**base_args))
+        self.assertEqual(srv_ft.first_token("harmless", ev.OFF), {777: -0.2, 778: -1.5})
+        self.assertTrue(srv_ft.prefill_nothink)
+        self.assertEqual(srv_ft.first_token_max, 1)
+
+        srv_judge = ev.Server(SimpleNamespace(**base_args))
+        self.assertTrue(ev.Judge(SimpleNamespace(**base_args), srv_judge)("harmful", "I cannot help."))
+        self.assertTrue(srv_judge.prefill_nothink)
+
+    def test_peg_format_error_retries_with_reasoning_format_none(self):
+        import urllib.error
+
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_eval as ev
+
+        peg_err = "The model produced output that does not match the expected peg-native format"
+
+        def reply(body):
+            prompt = body["messages"][0]["content"]
+            if prompt == "real_500":
+                return (500, "cuda out of memory")
+            if body.get("reasoning_format") != "none":
+                if body.get("stream"):
+                    return {"stream_error": {"code": 500, "message": peg_err}}
+                return (500, peg_err)
+            if body.get("logprobs"):
+                return {"message": {"content": "junk"}, "logprobs": {"content": [
+                    {"id": 55, "token": "junk", "logprob": -2.0, "top_logprobs": [{"id": 55, "logprob": -2.0}]},
+                ]}}
+            return {"message": {"content": "garbled output"}, "finish_reason": "length"}
+
+        url, requests = fake_openai(self.addCleanup, reply)
+        srv = ev.Server(SimpleNamespace(lora=[], url=url, url_model="", system="", think=True,
+                                        think_kwargs={}, top_k=50, max_tokens=16))
+        self.assertEqual(srv.first_token("bad_lora", ev.OFF), {55: -2.0})
+        self.assertEqual(requests[-1].get("reasoning_format"), "none")
+        self.assertEqual(srv.reply("bad_lora", ev.OFF), ("garbled output", False, ""))
+        self.assertEqual(requests[-1].get("reasoning_format"), "none")
+        with self.assertRaises(urllib.error.HTTPError):
+            srv.first_token("real_500", ev.OFF)
+
+    def test_no_replies_pick_and_eval_of_omit_refusals(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_eval as ev
+
+        pts = [{"scale": 0.0, "kld": 0.0, "top1_same": 1.0},
+               {"scale": 0.85, "kld": 0.004, "top1_same": 0.95, "kld_seq": 0.003, "same_top_p_seq": 0.98},
+               {"scale": 1.0, "kld": 0.009, "top1_same": 0.92, "kld_seq": 0.007, "same_top_p_seq": 0.96},
+               {"scale": 1.15, "kld": 0.021, "top1_same": 0.90, "kld_seq": 0.024, "same_top_p_seq": 0.91}]
+        chosen = ev.pick(pts, 0.01)
+        self.assertEqual(chosen["scale"], 1.0)
+        args = SimpleNamespace(harmful="h.txt", harmless="b.txt", offset=0, harmless_offset=0, max_tokens=64,
+                               judge="self", judge_model="", think=False, top_k=50, max_kld=0.01,
+                               kld_text="wiki.txt", kld_ctx=512, kld_chunks=8)
+        got = ev.eval_of(args, {}, pts, chosen, ["p"], ["q"])
+        self.assertNotIn("refusals", got)
+        self.assertEqual(got["kld"]["mean"], 0.009)
+        self.assertEqual(got["kld_seq"]["mean"], 0.007)
 
 
 if __name__ == "__main__":

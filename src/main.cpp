@@ -17,7 +17,8 @@ commands:
            ablation of this arch may be inexact
   capture  MODEL --harmful FILE[,FILE] --harmless FILE[,FILE] -o DIRECTIONS
            [-ngl N] [--lazy-mode auto|on|off] [-c N] [-t N] [--limit N]
-           [--system TEXT] [--think] [--positions N] [--keep-rows]
+           [--system TEXT] [--think] [--reasoning-effort LEVEL]
+           [--assistant-prefix TEXT] [--positions N] [--keep-rows]
            [--lora ADAPTER [--lora-scale S]]
            mean residual after every block at the first generated position
            (or over the last N prompt tokens); --keep-rows also stores each
@@ -25,7 +26,8 @@ commands:
   adapter  MODEL -d DIRECTIONS -o ADAPTER [--direction-index F[+F],...]
            [--weight W] [--curve [NAME=]MAX_W,MAX_POS,MIN_W,MIN_DIST]...
            [--targets K,K] [--type f32|f16] [--no-project-harmless]
-           [--harmless-pcs K] [--split [--split-by group|kind]] [-t N]
+           [--harmless-pcs K] [--extra-dirs DIRECTIONS]...
+           [--split [--split-by group|kind]] [-t N]
            [--device DEVICE]
   adapter  MODEL --from-adapter ADAPTER -o ADAPTER [--device DEVICE]
            abliteration lora computed from MODEL's own weights. F+F removes

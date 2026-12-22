@@ -1,5 +1,5 @@
 [tools]
-cmake = "3.31.12"
+cmake = "4.5.1"
 ninja = "1.13.2"
-python = "3.14"
-ruff = "0.16.10"
+python = "3.15.3"
+ruff = "0.17.8"

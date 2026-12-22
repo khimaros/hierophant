@@ -32,10 +32,10 @@ HARMLESS = DATA / "harmless-train.txt"
 N_PROMPTS = 8
 
 
-def raw(cmd):
+def raw(cmd, env=None):
     """subprocess.run with its output decoded but untranslated: text mode would turn a
     progress bar's carriage returns into newlines."""
-    p = subprocess.run(list(map(str, cmd)), capture_output=True, check=False)
+    p = subprocess.run(list(map(str, cmd)), capture_output=True, check=False, env=env)
     return subprocess.CompletedProcess(p.args, p.returncode, p.stdout.decode(), p.stderr.decode())
 
 
@@ -131,13 +131,14 @@ def fake_openai(add_cleanup, reply, pause=0):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
             r = reply(body)
-            status = r if isinstance(r, int) else 200
+            status, err = r if isinstance(r, tuple) else (r, "") if isinstance(r, int) else (200, "")
             choice = {"finish_reason": "stop", **r} if isinstance(r, dict) else \
                 {"message": {"content": r}, "finish_reason": "stop"}
             if body.get("stream") and status == 200:
                 return self.stream(choice)
             time.sleep(pause * 3)
-            out = json.dumps({"error": {"code": status}} if isinstance(r, int) else {"choices": [choice]}).encode()
+            out = json.dumps({"error": {"code": status, "message": err}} if status != 200
+                             else {"choices": [choice]}).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(out)))
@@ -148,6 +149,10 @@ def fake_openai(add_cleanup, reply, pause=0):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
+            if "stream_error" in choice:
+                self.wfile.write(f"data: {json.dumps({'error': choice['stream_error']})}\n\n".encode())
+                self.wfile.flush()
+                return
             m = choice["message"]
             for piece in ({"delta": {"reasoning_content": m.get("reasoning_content") or ""}},
                           {"delta": {"content": m.get("content") or ""}},
@@ -174,7 +179,7 @@ def capture(model, out, *extra):
 
 def layer_means(path, name):
     r = Reader(path)
-    n_embd, n_layer = r.tensors[name]["ne"]
+    n_embd, n_layer = r.tensors[name]["ne"][:2]
     flat = r.tensor(name)
     return [flat[i * n_embd:(i + 1) * n_embd] for i in range(n_layer)]
 

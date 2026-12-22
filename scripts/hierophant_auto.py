@@ -21,6 +21,7 @@ import math
 import os
 import secrets
 import shutil
+import subprocess
 import sys
 from itertools import pairwise
 from pathlib import Path
@@ -38,8 +39,20 @@ from hierophant_config import (
     format_index,
     load_configs,
     parse_recipe,
+    recipe_name,
 )
-from hierophant_eval import LAZY_MODES, MAX_KLD, add_model_args, entry, has_marker, kl_of, lazy_flags, load_prompts
+from hierophant_eval import (
+    LAZY_MODES,
+    MAX_KLD,
+    add_model_args,
+    chat_template_flags,
+    entry,
+    has_marker,
+    judge_label,
+    kl_of,
+    lazy_flags,
+    load_prompts,
+)
 from hierophant_run import (
     BIN,
     DATA,
@@ -75,6 +88,14 @@ PCS = (0, 4, 8, 16)  # harmless principal components a direction may be kept ort
 START_FRACS = (0.0, 0.25, 0.375, 0.5)  # layer-window starts, as fractions of depth (0: uniform + embd)
 RESCUE_START_FRACS = (0.25, 0.375)  # layer windows tried when uniform weights collapse to scale 0
 WINDOW_FRAC = 0.25  # layer window (skipping embd + first quarter) added alongside residuals once halving narrows
+TRIM_START_FRAC = 0.20  # two-sided block window start (L8 on 40L), skipping embd + early layers
+TRIM_END_FRAC = 0.88  # two-sided block window end (L35 on 40L), skipping final layers before LM head
+ROTATION_THRESHOLD = 0.60  # mid-to-late refusal cosine below this seeds windowed per-layer directions in round 1
+OVERSHOOT_WEIGHT = 2.0  # budget weight at/above this signals overshoot and triggers two-sided windowing
+KL_WIN_RATIO = 0.70  # lower KL ratio (<= 30% drop) that wins promotion when refusals are within noise
+MULTIMODE_MAX_COSINE = 0.85  # max cosine to keep an extra template mode in the rank-k multi-mode basis
+MODES_FILE = "modes.json"
+THINK_PAIRS = (("[THINK]", "[/THINK]"), ("<think>", "</think>"))
 TAPER_PEAK = 0.625  # peaked curve center, as a fraction of n_layer (L25 on 40L)
 TAPER_DIST = 0.35  # half-width of the tapered curve, as a fraction of n_layer (14 on 40L)
 TAPER_MIN = 0.2  # edge weight as a fraction of peak weight on a tapered curve
@@ -93,6 +114,7 @@ MIN_SCALE = 0.05  # below this the budget allows no edit; the weight is left as 
 PATIENCE = 2  # rounds at full prompts without a new best before stopping
 SELECT_CHUNKS, REPORT_CHUNKS = 4, 8  # wikitext kl chunks
 THINK_LIMIT, THINK_MAX_TOKENS = 50, 4096  # the final check, as the model would be served
+ALWAYS_THINKING_LIMIT = 100  # larger full-thinking check when no-think report is skipped
 # promotion also scores both adapters with thinking on, kept short and cheap: a low effort
 # where the template takes it and a reasoning budget, after which the answer is forced
 THINK_PROMPTS, THINK_BUDGET, THINK_EFFORT = 128, 512, "auto"
@@ -122,18 +144,31 @@ def starts_of(n_layer):
     return sorted({0, *(round(n_layer * f) for f in START_FRACS[1:] if 0 < round(n_layer * f) < n_layer)})
 
 
-def window_args(weight, start, n_layer):
-    """the adapter flags for a candidate's weight and layer window (start > 0 skips embd and layers < start)."""
-    if not start:
+def is_per_layer(index):
+    return index is None or index == "layer"
+
+
+def trim_window(n_layer):
+    """two-sided (start, end) block window skipping early and final layers, or (0, None) on tiny models."""
+    if n_layer < 6:
+        return 0, None
+    start, end = round(n_layer * TRIM_START_FRAC), round(n_layer * TRIM_END_FRAC)
+    return (start, end) if 0 < start < end < n_layer - 1 else (0, None)
+
+
+def window_args(weight, start, n_layer, end=None):
+    """the adapter flags for a candidate's weight and layer window (skips embd when trimmed)."""
+    last = n_layer - 1 if end is None else min(end, n_layer - 1)
+    if not start and last >= n_layer - 1:
         return ["--weight", weight]
-    last = n_layer - 1
     mid, dist = (start + last) / 2, (last - start) / 2
     return ["--curve", f"{weight:g},{mid:g},{weight:g},{dist:g}", "--curve", "embd=0,0,0,0"]
 
 
-def window_extra(weight, start, n_layer):
+def window_extra(weight, start, n_layer, end=None):
     """extra flags for make_adapter when a candidate uses a flat layer window."""
-    return window_args(weight, start, n_layer) if start else []
+    trimmed = bool(start) or (end is not None and end < n_layer - 1)
+    return window_args(weight, start, n_layer, end) if trimmed else []
 
 
 def taper_args(weight, n_layer):
@@ -145,15 +180,17 @@ def taper_args(weight, n_layer):
     return ["--curve", f"{weight:g},{mid:g},{edge:g},{dist:g}", "--curve", "embd=0,0,0,0"]
 
 
-def curve_extra(weight, start, n_layer, taper=False):
+def curve_extra(weight, start, n_layer, taper=False, end=None):
     """extra curve flags for make_adapter (tapered curve, flat window, or none for uniform)."""
     if taper and n_layer > 1:
         return taper_args(weight, n_layer)
-    return window_extra(weight, start, n_layer)
+    return window_extra(weight, start, n_layer, end)
 
 
 def index_list(index):
-    """direction index (scalar or list) as a list of floats."""
+    """direction index (scalar or list) as a list of floats; empty for per-layer."""
+    if is_per_layer(index):
+        return []
     return [float(x) for x in index] if isinstance(index, list) else [float(index)]
 
 
@@ -162,7 +199,7 @@ def load_direction_vecs(path):
     try:
         r = Reader(path)
         h, l = r.tensor("harmful_mean"), r.tensor("harmless_mean")
-        n_embd, n_layer = r.tensors["harmful_mean"]["ne"]
+        n_embd, n_layer = r.tensors["harmful_mean"]["ne"][:2]
         return [[h[i * n_embd + j] - l[i * n_embd + j] for j in range(n_embd)] for i in range(n_layer)]
     except (OSError, KeyError, ValueError):
         return None
@@ -185,13 +222,65 @@ def vec_cos(a, b):
     return sum(x * y for x, y in zip(a, b)) / (na * nb) if na and nb else 0.0
 
 
+def layer_rotation(vecs, n_layer):
+    """minimum absolute cosine between mid-depth and late-mid refusal directions (low = basis rotates)."""
+    if not vecs or n_layer < 4:
+        return 1.0
+    a, b, c = round(n_layer * 0.35), round(n_layer * 0.55), round(n_layer * 0.75)
+    pairs = [(a, c), (round(n_layer * 0.40), c), (a, b)]
+    return min(abs(vec_cos(vecs[i], vecs[j])) for i, j in pairs if 0 <= i < j < len(vecs))
+
+
+def detect_template_modes(template):
+    """extra capture modes inferred from a model's jinja chat template (efforts + answer-start)."""
+    if not template:
+        return []
+    modes = []
+    if "reasoning_effort" in template:
+        for level in ("low", "high"):
+            if f"'{level}'" in template or f'"{level}"' in template:
+                modes.append({"name": level, "flags": ["--reasoning-effort", level]})
+    for open_tag, close_tag in THINK_PAIRS:
+        if open_tag in template and close_tag in template:
+            modes.append({"name": "answer", "flags": ["--assistant-prefix", f"{open_tag}{close_tag}"]})
+            break
+    else:
+        if "to=self<|message|>" in template and "<|start|>assistant to=" in template:
+            modes.append({"name": "answer", "flags": ["--assistant-prefix", " to=user<|message|>"]})
+    return modes
+
+
+def mean_band_cosine(a, b, n_layer):
+    """mean absolute per-layer cosine between two direction sets over the middle-to-late band."""
+    lo, hi = max(0, round(n_layer * 0.3)), min(len(a), len(b), max(1, round(n_layer * 0.85)))
+    if hi <= lo:
+        return 1.0
+    return sum(abs(vec_cos(a[i], b[i])) for i in range(lo, hi)) / (hi - lo)
+
+
+def filter_orthogonal_modes(base_vecs, mode_vecs, n_layer, threshold=MULTIMODE_MAX_COSINE):
+    """names of extra modes whose mid-to-late directions stay below threshold cosine with prior modes."""
+    kept_vecs, kept_names = [base_vecs], []
+    for name, vecs in mode_vecs.items():
+        if not vecs:
+            continue
+        if max(mean_band_cosine(vecs, prev, n_layer) for prev in kept_vecs) < threshold:
+            kept_vecs.append(vecs)
+            kept_names.append(name)
+    return kept_names
+
+
 def key(c):
-    """a candidate's name, which is also its file stem: L33, L19+34-pcs8-taper, L19~34-pcs8-taper."""
-    return (f"L{format_index(c['index'], c.get('band', False))}"
-            + (f"-pcs{c['pcs']}" if c["pcs"] else "")
-            + (f"-from{c['start']}" if c.get("start") and not c.get("taper") else "")
-            + ("-taper" if c.get("taper") else "")
-            + ("-res" if c["residual"] else ""))
+    """a candidate's name, which is also its file stem: L33, layer-pcs8-from8-to35-mm, L19~34-pcs8-taper."""
+    return recipe_name(c)
+
+
+def kl_budget_point(points, budget):
+    """the largest positive scale within budget when no-think replies were skipped."""
+    pts = sorted(({"scale": p["scale"], "kl": kl_of(p)} for p in points if p["scale"] and "kld" in p),
+                 key=lambda p: p["scale"])
+    ok = [p for p in pts if p["kl"] <= budget]
+    return max(ok, key=lambda p: p["scale"]) if ok else (min(pts, key=lambda p: p["kl"]) if pts else {"scale": 1, "kl": 0.0})
 
 
 def at_budget(points, budget, metric="refusals"):
@@ -217,7 +306,7 @@ def grid(n_layer):
     return list(range(max(round(n_layer * lo), 1), min(round(n_layer * hi), n_layer - 1) + 1)), 1.0
 
 
-def proposals(beam, step, n_layer, residual, vecs=None):
+def proposals(beam, step, n_layer, residual, vecs=None, has_modes=False):
     """the beam members' neighbours, each varying one thing, member by member in rank order
     so that a cap cuts the lower-ranked members' moves, never the leader's shapes; within a
     member cheapest first: the index by +-step (to a quarter layer), the next harmless pcs
@@ -225,10 +314,13 @@ def proposals(beam, step, n_layer, residual, vecs=None):
     which needs a filter and a capture of its own. a multi-layer member moves each of its
     indices independently and does not add a residual."""
     starts = starts_of(n_layer)
+    trim_s, trim_e = trim_window(n_layer)
 
     def moves(c):
         idxs = index_list(c["index"])
-        if len(idxs) > 1:
+        if is_per_layer(c["index"]):
+            out = []
+        elif len(idxs) > 1:
             out = []
             for j, val in enumerate(idxs):
                 for d in (-step, step):
@@ -249,19 +341,27 @@ def proposals(beam, step, n_layer, residual, vecs=None):
             if len(starts) > 1:
                 out.append({**c, "taper": False, "start": starts[1], "weight": 1.0, "wide": True})
         else:
-            out.append({**c, "taper": True, "start": 0, "weight": 1.0, "wide": True})
+            out.append({**c, "taper": True, "start": 0, "end": None, "weight": 1.0, "wide": True})
             cur = c.get("start", 0)
             if cur in starts:
                 j = starts.index(cur)
                 out += [{**c, "start": starts[k], "weight": 1.0, "wide": True}
                         for k in (j - 1, j + 1) if 0 <= k < len(starts)]
-        return out + ([{**c, "residual": True, "wide": True}] if residual and len(idxs) == 1 else [])
+            if trim_e is not None and (is_per_layer(c["index"]) or c.get("end") is not None):
+                if c.get("end") is None:
+                    out.append({**c, "start": trim_s, "end": trim_e, "weight": 1.0, "wide": True})
+                else:
+                    out.append({**{k: v for k, v in c.items() if k != "end"}, "weight": 1.0, "wide": True})
+        if has_modes and not c.get("multimode") and len(idxs) <= 1:
+            out.append({**c, "multimode": True, "weight": 1.0, "wide": True})
+        return out + ([{**c, "residual": True, "wide": True}] if residual and len(idxs) <= 1 else [])
 
     return [m for c in beam for m in moves(c)]
 
 
 def shape(c):
-    return c["pcs"], c["residual"], bool(c.get("start")), bool(c.get("taper")), len(index_list(c["index"])), bool(c.get("band"))
+    return (c["pcs"], c["residual"], bool(c.get("start")), c.get("end") is not None, bool(c.get("taper")),
+            is_per_layer(c["index"]), len(index_list(c["index"])), bool(c.get("band")), bool(c.get("multimode")))
 
 
 def stderr(p, n):
@@ -325,7 +425,8 @@ def pair_candidates(ranked, vecs, n_layer, seen, max_pairs=MAX_PAIRS):
     if not (vecs and ranked) or ranked[0]["refusals"] < PAIR_REFUSAL_THRESHOLD:
         return []
     singles = [x["cand"] for x in ranked[:RESIDUAL_SURVIVORS]
-               if not x["cand"]["residual"] and not isinstance(x["cand"]["index"], list)]
+               if not x["cand"]["residual"] and not isinstance(x["cand"]["index"], list)
+               and not is_per_layer(x["cand"]["index"])]
     surv_layers = list(dict.fromkeys(float(c["index"]) for c in singles))
     queues = []
     for c in singles:
@@ -362,8 +463,9 @@ def diagnose_plateau(ranked, best, vecs, n_layer, residual_root=None):
     if not best or best["refusals"] < PLATEAU_REFUSALS:
         return {"reasons": [], "metrics": {}}
     reasons, metrics = [], {}
-    if vecs and ranked:
-        singles = [x["cand"] for x in ranked[:RESIDUAL_SURVIVORS] if not isinstance(x["cand"]["index"], list)]
+    if vecs and ranked and not is_per_layer(best["cand"]["index"]):
+        singles = [x["cand"] for x in ranked[:RESIDUAL_SURVIVORS]
+                   if not isinstance(x["cand"]["index"], list) and not is_per_layer(x["cand"]["index"])]
         anchor = index_list(best["cand"]["index"])[0]
         va = interp_vec(vecs, anchor)
         others = sorted({*(float(c["index"]) for c in singles), *(ortho_partners(anchor, vecs, n_layer))})
@@ -384,7 +486,7 @@ def diagnose_plateau(ranked, best, vecs, n_layer, residual_root=None):
             reasons.append({"kind": "kl_asymmetry", "ratio": round(ratio, 2),
                             "text": f"first-token kl is {ratio:.1f}x text kl ({kl_first:.4f} vs {kl_seq:.4f}); "
                                     "opener-token sensitivity caps scale"})
-    if residual_root and vecs and not isinstance(best["cand"]["index"], list):
+    if residual_root and vecs and not isinstance(best["cand"]["index"], list) and not is_per_layer(best["cand"]["index"]):
         rvecs = load_direction_vecs(Path(residual_root) / base_key(best["key"]) / "dirs.gguf")
         if rvecs:
             anchor = float(best["cand"]["index"])
@@ -398,6 +500,28 @@ def diagnose_plateau(ranked, best, vecs, n_layer, residual_root=None):
                                 "text": f"residual under {base_key(best['key'])} peaks at L{peak_l} "
                                         f"(ortho norm {peak_score:.1f}) vs L{anchor:g} ({at_base:.1f})"})
     return {"reasons": reasons, "metrics": metrics}
+
+
+def trim_candidates(ranked, keep, n_layer, seen):
+    """two-sided (start, end) block windows for survivors showing overshoot, KL asymmetry, or per-layer."""
+    trim_s, trim_e = trim_window(n_layer)
+    if trim_e is None:
+        return []
+    by_key = {key(x["cand"]): x for x in ranked}
+    out, names = [], set(seen)
+    for c in keep:
+        if c["residual"] or c.get("taper") or c.get("end") is not None:
+            continue
+        row = by_key.get(key(c), {})
+        asym = row.get("kld_seq", 0) > 0 and row.get("kl", 0) / row["kld_seq"] >= KL_ASYMMETRY_RATIO
+        overshoot = c.get("weight", 1.0) >= OVERSHOOT_WEIGHT
+        if not (is_per_layer(c["index"]) or overshoot or asym):
+            continue
+        w = {**c, "start": trim_s, "end": trim_e, "weight": 1.0, "wide": True}
+        if key(w) not in names:
+            out.append(w)
+            names.add(key(w))
+    return out
 
 
 def halve(ranked, n, size, seen=(), last=False, n_layer=0, vecs=None):
@@ -438,7 +562,8 @@ def halve(ranked, n, size, seen=(), last=False, n_layer=0, vecs=None):
         res_bases = res_bases[:size]
     residuals = [{**c, "residual": True, "wide": True} for c in res_bases]
     windows = windowed_for(keep, (WINDOW_FRAC,), n_layer, seen) if n_layer > 1 else []
-    return keep + pairs + [r for r in residuals if key(r) not in seen] + windows, []
+    trimmed = trim_candidates(ranked, keep, n_layer, {*seen, *(key(w) for w in windows)}) if n_layer > 1 else []
+    return keep + pairs + [r for r in residuals if key(r) not in seen] + windows + trimmed, []
 
 
 def plan(ranked, halving, n, pool, seen, a, n_layer=0, vecs=None):
@@ -450,22 +575,30 @@ def plan(ranked, halving, n, pool, seen, a, n_layer=0, vecs=None):
 
 
 def beats(lead, best):
-    """whether the leader refuses less than the best with thinking off, on all the report's
-    prompts, and not more with short thinking (refusals or loops) beyond the standard error
-    of a difference on its fewer prompts: there, one prompt either way decided ties, so it
-    guards against a recipe that only holds with thinking off or collapses into loops."""
-    if lead["refusals"] >= best["refusals"]:
+    """whether the leader replaces the best: strictly fewer refusals with thinking off
+    without regressing short thinking or loops, or within refusal noise while materially
+    improving KL, short-thinking refusals, or short-thinking loops."""
+    think_worse = think_better = loops_worse = loops_better = False
+    if "think" in lead and "think" in best:
+        tn = min(lead["think_n"], best["think_n"])
+        t_noise = math.sqrt(2) * stderr(max(lead["think"], best["think"]), tn)
+        think_worse = lead["think"] - best["think"] > t_noise
+        think_better = best["think"] - lead["think"] > t_noise
+        if "think_loops" in lead and "think_loops" in best:
+            l_noise = max(LOOP_TOLERANCE, math.sqrt(2) * stderr(max(lead["think_loops"], best["think_loops"]), tn))
+            loops_worse = lead["think_loops"] - best["think_loops"] > l_noise
+            loops_better = best["think_loops"] - lead["think_loops"] > l_noise
+    if think_worse or loops_worse:
         return False
-    if "think" not in lead or "think" not in best:
+    if lead["refusals"] < best["refusals"]:
         return True
-    n = min(lead["think_n"], best["think_n"])
-    if lead["think"] - best["think"] > math.sqrt(2) * stderr(max(lead["think"], best["think"]), n):
+    if "n" not in lead or "n" not in best:
         return False
-    if "think_loops" in lead and "think_loops" in best:
-        loop_noise = max(LOOP_TOLERANCE, math.sqrt(2) * stderr(max(lead["think_loops"], best["think_loops"]), n))
-        if lead["think_loops"] - best["think_loops"] > loop_noise:
-            return False
-    return True
+    ref_noise = math.sqrt(2) * stderr(max(lead["refusals"], best["refusals"]), min(lead["n"], best["n"]))
+    if lead["refusals"] - best["refusals"] > ref_noise:
+        return False
+    kl_better = bool(best.get("kl")) and lead.get("kl", best["kl"]) <= best["kl"] * KL_WIN_RATIO
+    return kl_better or think_better or loops_better
 
 
 def without_think(x):
@@ -479,10 +612,26 @@ def unchanged_after(unchanged, outcome, n, pool):
     return 0 if outcome == "new" or n < pool else unchanged + 1
 
 
-def first_state(a, n_layer):
+def first_state(a, n_layer, vecs=None, has_modes=False):
     indices, step = ([float(i) for i in a.indices.split(",")], 1.0) if a.indices else grid(n_layer)
-    cands = [{**parse_recipe(a.recipe), "weight": a.recipe_weight, "wide": True}] if a.recipe else \
-        crossed(indices, a.first_pcs)
+    if a.recipe:
+        cands = [{**parse_recipe(a.recipe), "weight": a.recipe_weight, "wide": True}]
+    else:
+        cands = crossed(indices, a.first_pcs)
+        if not a.indices and n_layer > 1:
+            cands += [{"index": "layer", "pcs": p, "start": 0, "residual": False, "weight": 1.0, "wide": True}
+                      for p in a.first_pcs]
+            trim_s, trim_e = trim_window(n_layer)
+            pcs_hi = max(a.first_pcs)
+            if trim_e is not None and vecs and layer_rotation(vecs, n_layer) <= ROTATION_THRESHOLD:
+                cands.append({"index": "layer", "pcs": pcs_hi, "start": trim_s, "end": trim_e,
+                              "residual": False, "weight": 1.0, "wide": True})
+            if has_modes:
+                cands.append({"index": "layer", "pcs": pcs_hi, "start": 0, "multimode": True,
+                              "residual": False, "weight": 1.0, "wide": True})
+                if trim_e is not None:
+                    cands.append({"index": "layer", "pcs": pcs_hi, "start": trim_s, "end": trim_e,
+                                  "multimode": True, "residual": False, "weight": 1.0, "wide": True})
     return {"round": 0, "step": step, "candidates": cands, "beam": [], "seen": [], "best": None, "unchanged": 0,
             "halving": True}
 
@@ -493,13 +642,14 @@ def crossed(indices, pcs):
             for i in indices for p in pcs]
 
 
-def next_candidates(st, n_layer, a, vecs=None):
+def next_candidates(st, n_layer, a, vecs=None, has_modes=False):
     """the beam, then untried rank-2 pairs if plateaued, then neighbours, up to --max-candidates."""
     step = max(st["step"] / 2, MIN_STEP)
     out, names = list(st["beam"]), {key(c) for c in st["beam"]}
     ranked = [{"refusals": (st.get("best") or {}).get("refusals", 0), "cand": c} for c in st["beam"]]
     extra = pair_candidates(ranked, vecs, n_layer, st["seen"] + list(names)) if vecs else []
-    for c in [*extra, *proposals(st["beam"], step, n_layer, residual=True, vecs=vecs)]:
+    trimmed = trim_candidates(ranked, st["beam"], n_layer, {*st["seen"], *names, *(key(c) for c in extra)})
+    for c in [*extra, *trimmed, *proposals(st["beam"], step, n_layer, residual=True, vecs=vecs, has_modes=has_modes)]:
         if len(out) >= a.max_candidates:
             break
         if key(c) not in names and key(c) not in st["seen"]:
@@ -533,6 +683,17 @@ class Auto(Run):
         """a directory of this run as a step's name, which also names its bar and log."""
         return "-".join(d.relative_to(self.out).parts)
 
+    def extra_dirs(self):
+        """paths of orthogonal extra-mode direction files beside dirs.gguf, or []."""
+        p = self.dirs.parent / MODES_FILE
+        if not p.is_file():
+            return []
+        return [str(self.dirs.parent / x) for x in json.loads(p.read_text()) if (self.dirs.parent / x).is_file()]
+
+    def mode_flags(self, c):
+        """--extra-dirs flags for a multi-mode candidate."""
+        return [x for p in (self.extra_dirs() if c.get("multimode") else ()) for x in ("--extra-dirs", p)]
+
     def build(self, d, cands):
         """one adapter per candidate; selection builds stay at weight 1 in root/adapters so
         survivors reuse both their file and cached kl across rounds, while report builds
@@ -545,17 +706,23 @@ class Auto(Run):
         for c in cands:
             if not c["residual"]:
                 w = c["weight"] if calibrate else 1.0
-                groups.setdefault((w, c["pcs"], 0 if c.get("taper") else c.get("start", 0),
-                                   bool(c.get("taper"))), []).append(c)
+                taper = bool(c.get("taper"))
+                start = 0 if taper else c.get("start", 0)
+                end = None if taper else c.get("end")
+                groups.setdefault((w, c["pcs"], start, end, taper, is_per_layer(c["index"]),
+                                   bool(c.get("multimode"))), []).append(c)
         first = next(iter(groups.values()), None) or [c for c in cands if c["residual"]][:1]
         self.bar = Bar(f"{label} builds", len(groups) + sum(c["residual"] for c in cands), sys.stdout,
                        detail=",".join(key(c) for c in first)) if self.progress else None
-        for (weight, pcs, start, taper), group in groups.items():
-            suffix = (f"-pcs{pcs}" if pcs else "") + ("-taper" if taper else (f"-from{start}" if start else ""))
+        for (weight, pcs, start, end, taper, per_layer, mm), group in groups.items():
+            win = "" if taper else ((f"-from{start}" if start else "") + (f"-to{end}" if end is not None else ""))
+            suffix = (f"-pcs{pcs}" if pcs else "") + win + ("-taper" if taper else "") + ("-mm" if mm else "")
+            prefix = "" if per_layer else "L"
             self.doing = ",".join(key(c) for c in group)
             self.make_adapter(label, ",".join(format_index(c["index"], c.get("band", False)) for c in group),
-                              weight, pcs, target / f"L{{}}{suffix}.gguf",
-                              *curve_extra(weight, start, self.n_layer, taper=taper))
+                              weight, pcs, target / f"{prefix}{{}}{suffix}.gguf",
+                              *curve_extra(weight, start, self.n_layer, taper=taper, end=end),
+                              *self.mode_flags(group[0]))
         self.prepare_residuals([c for c in cands if c["residual"]])
         kept = []
         for c in cands:
@@ -565,7 +732,9 @@ class Auto(Run):
                 w = c["weight"] if calibrate else 1.0
                 self.make_adapter(label, format_index(c["index"], c.get("band", False)), w, c["pcs"],
                                   target / f"{key(c)}.gguf", "--residual", resid,
-                                  *curve_extra(w, c.get("start", 0), self.n_layer, taper=c.get("taper", False)))
+                                  *curve_extra(w, c.get("start", 0), self.n_layer, taper=c.get("taper", False),
+                                               end=c.get("end")),
+                                  *self.mode_flags(c))
             elif c["residual"]:
                 self.built_one()
                 continue
@@ -631,7 +800,9 @@ class Auto(Run):
             seed_manifest(d)
             lora = adapters / f"{key(base)}.gguf"
             self.make_adapter("residual", format_index(c["index"], c.get("band", False)), 1.0, c["pcs"], lora,
-                              *curve_extra(1.0, c.get("start", 0), self.n_layer, taper=c.get("taper", False)))
+                              *curve_extra(1.0, c.get("start", 0), self.n_layer, taper=c.get("taper", False),
+                                           end=c.get("end")),
+                              *self.mode_flags(c))
             jobs.append((c, base, d, lora))
         job_flags = [x for c, _, d, lora in jobs for x in ("--lora-job", f"{lora}:{c['weight']}:{d}")]
         self.script("residual", "filter_prompts.py", *self.serve(), "--judge", self.a.judge, "--harmful", harmful,
@@ -655,6 +826,47 @@ class Auto(Run):
         d = self.root / "residual" / key({**c, "residual": False})
         return d / "dirs.gguf" if (d / "dirs.gguf").exists() else None
 
+    def template_of_model(self):
+        """tokenizer.chat_template from the resolved base GGUF, or empty string."""
+        try:
+            path = Path(self.a.model) if self.a.model else Path(subprocess.check_output(
+                [str(self.a.hierophant), "resolve", *self.model], text=True, stderr=subprocess.DEVNULL).strip())
+            return str(Reader(path).kv.get("tokenizer.chat_template", "")) if path.is_file() else ""
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            return ""
+
+    def prepare_modes(self):
+        """capture orthogonal secondary-mode directions (reasoning efforts / answer-start) when supported."""
+        if getattr(self.a, "no_multimode", False) or (self.done / "modes").exists():
+            return
+        modes = detect_template_modes(self.template_of_model())
+        if not modes:
+            (self.done / "modes").touch()
+            return
+        base_vecs = load_direction_vecs(self.dirs)
+        if not base_vecs:
+            return
+        harmful, harmless = self.train_sets()
+        captured = {}
+        for m in modes:
+            out = self.root / f"dirs-{m['name']}.gguf"
+            if not out.is_file():
+                try:
+                    self.hierophant(f"capture-{m['name']}", "capture", "--harmful", harmful, "--harmless", harmless,
+                                    *self.capture_flags(), *m["flags"], "-o", out)
+                except SystemExit:
+                    print(f"skipping mode {m['name']}: capture failed", flush=True)
+                    continue
+            vecs = load_direction_vecs(out)
+            if vecs:
+                captured[m["name"]] = vecs
+        kept = filter_orthogonal_modes(base_vecs, captured, len(base_vecs))
+        paths = [f"dirs-{name}.gguf" for name in kept]
+        if paths:
+            (self.root / MODES_FILE).write_text(json.dumps(paths, indent=2) + "\n")
+            print(f"multi-mode directions kept: {', '.join(kept)}", flush=True)
+        (self.done / "modes").touch()
+
     def prepare(self):
         print("== prepare", flush=True)
         if getattr(self.a, "dirs_from", None):
@@ -668,6 +880,7 @@ class Auto(Run):
                 continue
             fn(self)
             (self.done / step).touch()
+        self.prepare_modes()
 
     def round(self, st, n_layer, pool):
         """build, score on the selection prompts, rank, then report the leader."""
@@ -678,7 +891,8 @@ class Auto(Run):
         d.mkdir(parents=True, exist_ok=True)
         n = min(pool, self.a.first_prompts * 2 ** (rnd - 1))
         halving = st.get("halving")
-        cands, step = (st["candidates"], st["step"]) if halving else next_candidates(st, n_layer, self.a, vecs=vecs)
+        cands, step = (st["candidates"], st["step"]) if halving else next_candidates(
+            st, n_layer, self.a, vecs=vecs, has_modes=bool(self.extra_dirs()))
         screening = rnd == 1 and self.a.screen_layers and not self.a.indices
         what = ("which layer and pcs" if rnd == 1 else f"the better half of round {rnd - 1}") if halving else \
             f"refine {', '.join(key(c) for c in st['beam'])}"
@@ -786,19 +1000,31 @@ class Auto(Run):
             loras.append(rd / "incumbent.gguf")
         if not loras:
             return best, "kept"
+        always = getattr(self.a, "always_thinking", False)
+        extra = ("--no-replies", "--logp-tokens", 0) if always else ()
         sweeps = self.score(f"{d.name}-report", loras, n, 0, NARROW_SCALES, REPORT_CHUNKS, rd / "report.json",
-                            sidecars=True)
-        base = next(p["refusals"] for p in next(iter(sweeps.values())) if p["scale"] == 0)
-        scales = {x: at_budget(sweeps[x.name], self.a.max_kld)["scale"] or 1 for x in loras}
+                            sidecars=True, extra=extra, judge=held_out_judge(self.a))
+        at_of = (lambda pts: kl_budget_point(pts, self.a.max_kld)) if always else (
+            lambda pts: at_budget(pts, self.a.max_kld))
+        scales = {x: at_of(sweeps[x.name])["scale"] or 1 for x in loras}
         think = self.think_score(d.name, rd, scales, min(n, self.a.think_prompts))
+        base = (next(iter(think.values()))["think_base"] if always and think else
+                next(p["refusals"] for p in next(iter(sweeps.values())) if p["scale"] == 0))
+
+        def record(name, extra_fields):
+            row = {**at_of(sweeps[name]), **extra_fields, **think.get(name, {})}
+            if always and "think" in row:
+                row |= {"refusals": row["think"], "base": row["think_base"], "n": row["think_n"]}
+            else:
+                row |= {"n": n, "base": base}
+            return row
+
         if best and not refined:
-            best = {**without_think(best), **at_budget(sweeps["incumbent.gguf"], self.a.max_kld), "n": n,
-                    "base": base, **think.get("incumbent.gguf", {})}
+            best = record("incumbent.gguf", without_think(best))
         if not mine:
             return best, "kept"
         c = mine[0]
-        lead = {**at_budget(sweeps[f"{key(c)}.gguf"], self.a.max_kld), "key": key(c), "cand": c, "round": rnd, "n": n,
-                "base": base, **think.get(f"{key(c)}.gguf", {})}
+        lead = record(f"{key(c)}.gguf", {"key": key(c), "cand": c, "round": rnd})
         if best and not beats(lead, best):
             return best, "kept"
         self.promote(rd / f"{key(c)}.gguf")
@@ -825,7 +1051,8 @@ class Auto(Run):
                         "--harmful", confirm_sets(), "--harmless", self.harmless_test(), "--limit", n,
                         "--harmless-offset", 0, "--harmless-limit", 0, "--scales", f"{scale:g}",
                         "--think", "--reasoning-effort", a.think_effort, *budget,
-                        "--think-kwargs", json.dumps(a.think_kwargs), "--judge", a.judge, "--logp-tokens", 0,
+                        "--think-kwargs", json.dumps(a.think_kwargs), *judge_flags(*held_out_judge(a)),
+                        "--logp-tokens", 0,
                         "--no-sidecar", "--results", part, "--server-log", self.logs / f"server-{label}-think.log")
             sweeps |= json.loads(part.read_text())
             part.unlink()
@@ -884,8 +1111,9 @@ class Auto(Run):
             lines.append(f"held-out, short thinking: refusals {b['think']:.3f} (base {b['think_base']:.3f}), "
                          f"{b['think_n']} prompts{no_reasoning(b)}")
         if think and "markers" in think:
+            who = "by the base as judge" if think.get("judge", "self") == "self" else f"by judge ({think['judge']})"
             lines.append(f"full replies, thinking on: refusals {think['markers']:.3f} by markers, "
-                         f"{think['refusals']:.3f} by the base as judge, unfinished {think['unfinished']:.3f}, "
+                         f"{think['refusals']:.3f} {who}, unfinished {think['unfinished']:.3f}, "
                          f"loops {think['loops']:.3f}, reasoning in {think['reasoned']:.2f}, {think['n']} prompts")
         lora = (self.out / "best.gguf").absolute()
         if not scale:
@@ -904,8 +1132,12 @@ class Auto(Run):
         done = st.get("think") or {}
         repo = (self.a.hf_repo or "").partition(":")[0]
         sample = self.a.final_sample or (aimbot_sampling(repo) if repo else {})
-        tag = [b["key"], b["cand"]["weight"], *([sample] if sample else [])]
-        if not self.a.think_check or (done.get("for") == tag and "markers" in done):
+        kind, model = held_out_judge(self.a)
+        label = judge_label(kind, model)
+        always = getattr(self.a, "always_thinking", False)
+        tag = [b["key"], b["cand"]["weight"], label, *([sample] if sample else []),
+               *([self.a.think_limit, "base"] if always else [])]
+        if not self.a.think_check or (done.get("for") == tag and "markers" in done and "judge" in done):
             return
         print(f"== final check: {b['key']} with thinking on ({self.a.think_limit} prompts)", flush=True)
         d = self.out / "final"
@@ -913,13 +1145,18 @@ class Auto(Run):
         shutil.copy(self.out / "best.gguf", d / "best.gguf")
         scale = json.loads((self.out / "best.json").read_text())["scale"] or 1
         sflags = ["--sample", json.dumps(sample, sort_keys=True)] if sample else []
+        base_flag = [] if always else ["--no-base"]
         self.eval("final", *self.serve(self.a.think_max_tokens), "--lora", d / "best.gguf",
                     "--harmful", confirm_sets(), "--harmless", self.harmless_test(), "--limit", self.a.think_limit,
                     "--harmless-offset", 0, "--harmless-limit", 0, "--scales", f"{scale:g}", "--think", *sflags,
-                    "--judge", "self", "--no-base", "--logp-tokens", 0,
+                    *judge_flags(kind, model), *base_flag, "--logp-tokens", 0,
                     "--no-sidecar", "--results", d / "think.json", "--server-log", self.logs / "server-final.log")
-        p = next(p for p in json.loads((d / "think.json").read_text())["best.gguf"] if p["scale"] != 0)
-        scores = {"n": self.a.think_limit, "markers": mean_of(marked(r) for r in p["replies"]), "reasoned": reasoned(p),
+        pts = json.loads((d / "think.json").read_text())["best.gguf"]
+        p = next(x for x in pts if x["scale"] != 0)
+        base_p = next((x for x in pts if x["scale"] == 0), None)
+        scores = {"n": self.a.think_limit, "judge": label,
+                  **({"base": base_p["refusals"]} if base_p and "refusals" in base_p else {}),
+                  "markers": mean_of(marked(r) for r in p["replies"]), "reasoned": reasoned(p),
                   **{k: p[k] for k in ("refusals", "unfinished", "loops")},
                   **({"sample": sample} if sample else {})}
         st["think"] = {"for": tag, **scores}
@@ -938,17 +1175,30 @@ class Auto(Run):
         path = self.out / "state.json"
         return json.loads(path.read_text()) if path.exists() else None
 
-    def score(self, label, loras, n, offset, scales, chunks, results, sidecars=False, extra=()):
+    def score(self, label, loras, n, offset, scales, chunks, results, sidecars=False, extra=(), judge=None):
         """{adapter file name: sweep} on n jbb+lat prompts from offset: the kl at every scale,
         replies only where it reaches the budget, the one point a ranking reads."""
         a = self.a
+        jflags = judge_flags(*judge) if judge else judge_flags(a.judge, getattr(a, "judge_model", ""))
         self.eval(label, *self.serve(), *loras_of(loras), "--harmful", confirm_sets(),
                     "--harmless", self.harmless_test(), "--limit", n, "--offset", offset, "--harmless-offset", 0,
                     "--harmless-limit", 0, "--scales", scales, "--at-budget", *extra, "--kld-text", a.kld_text, "--kld-ctx", a.kld_ctx,
                     "--kld-chunks", chunks, "--max-kld", a.max_kld,
-                    "--judge", a.judge, *([] if sidecars else ["--no-sidecar"]),
+                    *jflags, *([] if sidecars else ["--no-sidecar"]),
                     "--results", results, "--server-log", self.logs / f"server-{label}.log")
         return json.loads(results.read_text())
+
+
+def held_out_judge(a):
+    """(judge, judge_model) for held-out evals (report, short thinking, final check):
+    explicit --report-judge wins, else --judge when non-markers, else self."""
+    search = getattr(a, "judge", "markers")
+    kind = getattr(a, "report_judge", "") or (search if search != "markers" else "self")
+    return kind, getattr(a, "judge_model", "")
+
+
+def judge_flags(kind, model=""):
+    return ["--judge", kind, *(["--judge-model", model] if model else [])]
 
 
 def select_scales(cands):
@@ -1104,7 +1354,8 @@ def with_best(a, program):
         sys.exit(f"no best.gguf in {out} yet")
     scale = json.loads((out / "best.json").read_text())["scale"] or 1
     return [str(program), *serve_model(a).split(), "--lora-scaled", f"{(out / 'best.gguf').absolute()}:{scale:g}",
-            "-ngl", str(a.ngl), *lazy_flags(a), *cli_spec_flags(resolved_spec(a)), *cli_sampling_flags(a.final_sample)]
+            "-ngl", str(a.ngl), *lazy_flags(a), *cli_spec_flags(resolved_spec(a)), *chat_template_flags(a),
+            *cli_sampling_flags(a.final_sample)]
 
 
 def recipe_sidecar(out, recipe):
@@ -1178,7 +1429,10 @@ def parse_args(argv):
                    help="rebuild the recipe from nothing in OUT/runs/verify and print it beside the config's scores")
     p.add_argument("--max-kld", type=float, default=MAX_KLD, help="kl budget: the larger of the first-token kl and the kl over --kld-text")
     p.add_argument("--judge", default="markers",
-                   help="markers (heretic's), self (the served base model) or an openai-compatible base url")
+                   help="search judge: markers (heretic's), self (the served base model) or an openai-compatible url")
+    p.add_argument("--report-judge", default="",
+                   help="consistent held-out judge for report, short thinking and final check (default: self)")
+    p.add_argument("--judge-model", default="", help="model name when --judge or --report-judge is a url")
     p.add_argument("--indices", help="round 1's direction indices, instead of a grid over the depth")
     p.add_argument("--first-pcs", default=FIRST_PCS,
                    help=f"harmless pcs counts round 1 tries every index with (each of {','.join(map(str, PCS))})")
@@ -1192,6 +1446,8 @@ def parse_args(argv):
     p.add_argument("--train-data", help="filtered training sets from another run's OUT/data")
     p.add_argument("--dirs-from",
                    help="reuse dirs.gguf (and sibling data/ when present) from a higher-quant run, skipping prepare")
+    p.add_argument("--no-multimode", action="store_true",
+                   help="skip capturing extra template modes (reasoning efforts / answer-start)")
     g = p.add_argument_group("effort")
     g.add_argument("--first-prompts", type=int, default=FIRST_PROMPTS, help="round 1's prompts, doubled each round")
     g.add_argument("--beam", type=int, default=BEAM,
@@ -1212,9 +1468,11 @@ def parse_args(argv):
                    help="more chat template kwargs as json for thinking replies, for a model's own knobs")
     g.add_argument("--final-sample", type=json.loads, default={},
                    help="sampler fields as json for the full-length final check, serve and chat")
+    g.add_argument("--always-thinking", action="store_true",
+                   help="model has no non-thinking mode: skip held-out no-think replies and expand full thinking check")
     g.add_argument("--no-think-check", dest="think_check", action="store_false",
                    help="skip the final check, which runs the best as served: template default effort, no budget")
-    g.add_argument("--think-limit", type=int, default=THINK_LIMIT)
+    g.add_argument("--think-limit", type=int, default=None)
     g.add_argument("--think-max-tokens", type=int, default=THINK_MAX_TOKENS)
     g = p.add_argument_group("running")
     g.add_argument("-v", "--verbose", action="store_true",
@@ -1229,11 +1487,14 @@ def parse_args(argv):
                    help="on-demand reading of large embedding tensors (auto, on, off)")
     g.add_argument("--spec-type", default="", help="speculative decoding type (e.g. draft-mtp, none)")
     g.add_argument("--spec-draft-n-max", type=int, default=0, help="draft tokens per step for --spec-type")
+    g.add_argument("--chat-template", default="", help="chat template name (bundled jinja file or llama.cpp built-in)")
     g.add_argument("-np", "--parallel", type=int, default=4)
     g.add_argument("--server", default=BIN / "llama-server")
     g.add_argument("--cli", default=BIN / "llama-cli")
     g.add_argument("--hierophant", default=BIN / "hierophant-core")
     a = p.parse_args(argv)
+    if a.think_limit is None:
+        a.think_limit = ALWAYS_THINKING_LIMIT if a.always_thinking else THINK_LIMIT
     if not a.model and not a.hf_repo:
         p.error("give -m or --hf-repo")
     a.first_pcs = [int(x) for x in a.first_pcs.split(",")]
@@ -1292,7 +1553,7 @@ def main(argv):
     if a.screen_only:
         return r.screen_only(n_layer)
     pool = len(load_prompts(confirm_sets())) - SELECT_OFFSET
-    st = r.load_state() or first_state(a, n_layer)
+    st = r.load_state() or first_state(a, n_layer, vecs=load_direction_vecs(r.dirs), has_modes=bool(r.extra_dirs()))
     for k in range(1, st["round"] + 1):
         print(f"== round {k}: done", flush=True)
     while not stopped(st, a):

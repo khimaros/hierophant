@@ -4,11 +4,28 @@ project(hierophant C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# keep binaries relocatable and free of local build paths in rpath and debug/assert strings.
+set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+set(CMAKE_MACOSX_RPATH ON)
+if(APPLE)
+    # CMAKE_BUILD_RPATH_USE_ORIGIN is elf-only; use install rpath and strip N_OSO debug paths at link time.
+    set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
+    set(CMAKE_INSTALL_RPATH "@loader_path")
+    add_link_options("LINKER:-S")
+else()
+    set(CMAKE_BUILD_RPATH "$ORIGIN")
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(
+        "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=/src"
+        "-ffile-prefix-map=${CMAKE_BINARY_DIR}=/build")
+endif()
 
 # the llama.cpp build every adapter is validated against. override the source
 # with -DFETCHCONTENT_SOURCE_DIR_LLAMA_CPP=<checkout> to reuse a local tree.
 set(LLAMA_CPP_REPO   "https://github.com/ggml-org/llama.cpp")
-set(LLAMA_CPP_COMMIT "a274a3948fa5c917d54a3f28fe8af74bca513688")
+set(LLAMA_CPP_COMMIT "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e")
 
 set(LLAMA_BUILD_COMMON   ON  CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS    ON  CACHE BOOL "" FORCE)

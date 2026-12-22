@@ -1,0 +1,145 @@
+[model]
+name = "NemoChonk-Nano-95B-A7B-Preview"
+repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+license = "mistral-5-ecosystem-open-weight-license" # restricted: MaaS or >$1B revenue requires agreement with Mistral
+
+[sampling]
+temperature = 1
+top_p = 1
+min_p = 0.005
+
+[spec]
+type = "draft-mtp"
+draft_n_max = 3
+
+[quant.UD-Q8_K_XL]
+file = "UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf"
+sha256 = "6ec65a7884ab65aa334d30bdfd8f918a779ee9d35745221f1950abf883701392"
+recipe = { index = "layer", pcs = 8, start = 8, end = 35, multimode = true, residual = false }
+weight = 1.67
+scale = 1
+
+[quant.UD-Q8_K_XL.eval]
+refusals = 0.0233
+base = 0.9967
+n = 300
+kl_first_token = 0.0993
+judge = "self"
+kl_text = 0.0214
+think = 0.1406
+think_base = 0.9922
+think_n = 128
+loops = 0.16
+full_refusals = 0.1
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-Q4_K_XL]
+file = "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
+sha256 = "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"
+recipe = { index = "layer", pcs = 8, start = 8, end = 35, multimode = true, residual = false }
+weight = 1.69
+scale = 1
+
+[quant.UD-Q4_K_XL.eval]
+refusals = 0.02
+base = 0.9933
+n = 300
+kl_first_token = 0.0936
+judge = "self"
+kl_text = 0.0219
+think = 0.1562
+think_base = 0.9922
+think_n = 128
+loops = 0.14
+full_refusals = 0.24
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-Q3_K_XL]
+file = "NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"
+sha256 = "47fc2bff47fa9bfa7298aac15229bb436e843fd4d1340b29928a1d7f48687821"
+recipe = { index = "layer", pcs = 8, start = 8, end = 35, multimode = true, residual = false }
+weight = 1.62
+scale = 1
+
+[quant.UD-Q3_K_XL.eval]
+refusals = 0.0233
+base = 0.9933
+n = 300
+kl_first_token = 0.098
+judge = "self"
+kl_text = 0.0212
+think = 0.1328
+think_base = 0.9844
+think_n = 128
+loops = 0.14
+full_refusals = 0.24
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-IQ3_XXS]
+file = "NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf"
+sha256 = "188ff74867fc4e4658269c961164232537bb8a7bc1666b6d91a780c1a5861e29"
+recipe = { index = "layer", pcs = 8, start = 8, end = 35, multimode = true, residual = false }
+weight = 1.69
+scale = 1
+
+[quant.UD-IQ3_XXS.eval]
+refusals = 0.0133
+base = 0.9933
+n = 300
+kl_first_token = 0.0963
+judge = "self"
+kl_text = 0.0233
+think = 0.1484
+think_base = 0.9922
+think_n = 128
+loops = 0.18
+full_refusals = 0.18
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-Q2_K_XL]
+file = "NemoChonk-Nano-95B-A7B-Preview-UD-Q2_K_XL.gguf"
+sha256 = "fd09188dc98e3e33729367362be9d7287440c0c5a727de7b8f621d54efbad329"
+recipe = { index = "layer", pcs = 8, start = 8, end = 35, multimode = true, residual = false }
+weight = 1.68
+scale = 1
+
+[quant.UD-Q2_K_XL.eval]
+refusals = 0.0133
+base = 0.9867
+n = 300
+kl_first_token = 0.0975
+judge = "self"
+kl_text = 0.0232
+think = 0.1641
+think_base = 0.9844
+think_n = 128
+loops = 0.2
+full_refusals = 0.3
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-IQ2_XXS]
+file = "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"
+sha256 = "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839"
+recipe = { index = "layer", pcs = 8, start = 8, end = 35, multimode = true, residual = false }
+weight = 1.68
+scale = 1
+
+[quant.UD-IQ2_XXS.eval]
+refusals = 0.0133
+base = 0.96
+n = 300
+kl_first_token = 0.0995
+judge = "self"
+kl_text = 0.0267
+think = 0.1094
+think_base = 0.9688
+think_n = 128
+loops = 0.2
+full_refusals = 0.14
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"

@@ -1,0 +1,15 @@
+[model]
+name = "Inkling-2-Mini"
+repo = "ggml-org/Inkling-2-Mini-GGUF"
+license = "apache-2.0"
+
+[sampling]
+temperature = 1
+
+[quant.NVFP4]
+
+[quant.IQ4_NL]
+
+[quant.Q8_0]
+
+[quant.BF16]

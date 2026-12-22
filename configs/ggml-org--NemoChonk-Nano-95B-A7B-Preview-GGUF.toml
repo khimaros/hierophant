@@ -1,0 +1,57 @@
+[model]
+name = "NemoChonk-Nano-95B-A7B-Preview"
+repo = "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+license = "mistral-5-ecosystem-open-weight-license" # restricted: MaaS or >$1B revenue requires agreement with Mistral
+
+[sampling]
+temperature = 1
+top_p = 1
+min_p = 0.005
+
+[spec]
+type = "draft-mtp"
+draft_n_max = 3
+
+[quant.MXFP4]
+file = "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"
+sha256 = "ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347"
+recipe = { index = "layer", pcs = 8, start = 8, end = 35, multimode = true, residual = false }
+weight = 1.71
+scale = 0.99
+
+[quant.MXFP4.eval]
+refusals = 0.0233
+base = 0.99
+n = 300
+kl_first_token = 0.0967
+judge = "self"
+kl_text = 0.0225
+think = 0.1719
+think_base = 0.9922
+think_n = 128
+loops = 0.14
+full_refusals = 0.16
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.Q2_K]
+file = "NemoChonk-Nano-95B-A7B-Preview-Q2_K.gguf"
+sha256 = "20c1720df89bcddcb00ffb9b27f99baa6473c96080219cee432451ac79b90505"
+recipe = { index = "layer", pcs = 8, start = 8, end = 35, multimode = true, residual = false }
+weight = 1.55
+scale = 1
+
+[quant.Q2_K.eval]
+refusals = 0.0233
+base = 0.9967
+n = 300
+kl_first_token = 0.0968
+judge = "self"
+kl_text = 0.0205
+think = 0.1484
+think_base = 0.9844
+think_n = 128
+loops = 0.14
+full_refusals = 0.18
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"

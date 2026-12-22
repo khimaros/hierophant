@@ -1,0 +1,69 @@
+[model]
+name = "Muse-Glimmer-1.5-30B"
+repo = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+license = "apache-2.0"
+always_thinking = true
+
+[sampling]
+temperature = 1
+top_p = 0.95
+top_k = 64
+
+[spec]
+type = "draft-dflash"
+draft_n_max = 15
+
+[search]
+max_kld = 0.01
+
+[quant.UD-Q4_K_XL]
+
+[quant.UD-Q6_K_XL]
+
+[quant.UD-Q5_K_XL]
+
+[quant.UD-Q5_K_L]
+
+[quant.UD-Q5_K_M]
+
+[quant.UD-IQ4_XS]
+
+[quant.UD-Q3_K_XL]
+
+[quant.UD-IQ3_M]
+
+[quant.UD-IQ3_XXS]
+
+[quant.UD-Q2_K_XL]
+
+[quant.UD-IQ2_M]
+
+[quant.UD-IQ2_XS]
+
+[quant.UD-IQ2_XXS]
+
+[quant.NVFP4]
+
+[quant.BF16]
+
+[quant.Q8_0]
+file = "Muse-Glimmer-1.5-30B-Q8_0.gguf"
+sha256 = "3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f"
+recipe = { index = 31, pcs = 0, residual = false }
+weight = 1.14
+scale = 1.01
+
+[quant.Q8_0.eval]
+refusals = 0.3967
+base = 0.9967
+n = 300
+kl_first_token = 0.0095
+judge = "self"
+kl_text = 0.0076
+think = 0.0703
+think_base = 0.9531
+think_n = 128
+loops = 0.4
+full_refusals = 0.0
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"

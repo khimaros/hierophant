@@ -64,7 +64,8 @@ class Run:
 
     def serve(self, max_tokens=None):
         a = self.a
-        return ["-ngl", a.ngl, *lazy_flags(a), *spec_arg_flags(a), "-np", a.parallel, "--server", a.server,
+        tpl = ["--chat-template", a.chat_template] if getattr(a, "chat_template", "") else []
+        return ["-ngl", a.ngl, *lazy_flags(a), *spec_arg_flags(a), *tpl, "-np", a.parallel, "--server", a.server,
                 "--hierophant", a.hierophant, "--max-tokens", max_tokens or a.max_tokens]
 
     def sh(self, step, *cmd):

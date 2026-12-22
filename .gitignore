@@ -1,5 +1,6 @@
 /build/
 /build-vulkan/
+/dist/
 /models/
 /runs/
 /out/

@@ -19,6 +19,8 @@ struct directions {
     std::string        harmless_set;
     std::string        lora;               // adapter applied while capturing, for a residual direction
     double             lora_scale = 0;
+    std::string        reasoning_effort;   // chat_template_kwargs reasoning_effort when set
+    std::string        assistant_prefix;   // literal prefix appended after the chat template generation prompt
     std::vector<float> harmful;            // [n_layer][n_embd]
     std::vector<float> harmless;           // [n_layer][n_embd]
     std::vector<float> harmless_rows;      // [n_layer][n_harmless][n_embd], with --keep-rows

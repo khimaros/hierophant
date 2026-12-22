@@ -14,6 +14,8 @@ struct tensor_ref {
     ggml_type       type;
     int64_t         ne[4];
     const uint8_t * data;
+    const float *   scale       = nullptr; // companion .scale tensor, if present (e.g. nvfp4, f8_e4m3)
+    int64_t         scale_ne[2] = { 0, 0 };
 
     int64_t n_rows() const { return ne[1] * ne[2] * ne[3]; }
 
@@ -21,7 +23,10 @@ struct tensor_ref {
 
     int n_dims() const { return ne[3] > 1 ? 4 : ne[2] > 1 ? 3 : ne[1] > 1 ? 2 : 1; }
 
-    // dequantize one row with ggml's own reference routines.
+    // multiplier from the companion .scale tensor for this row, or 1 if unscaled.
+    float row_scale(int64_t row) const;
+
+    // dequantize one row with ggml's own reference routines, applying any companion scale.
     void dequantize_row(int64_t row, float * out) const;
 };
 
@@ -41,7 +46,12 @@ struct model_file {
 
     int64_t n_embd() const { return get_int(arch() + ".embedding_length"); }
 
-    int64_t n_layer() const { return get_int(arch() + ".block_count"); }
+    // trunk layers only, excluding trailing nextn MTP draft blocks (matches llama_hparams::n_layer).
+    int64_t n_layer() const {
+        const int64_t all   = get_int(arch() + ".block_count");
+        const int64_t nextn = get_int(arch() + ".nextn_predict_layers", 0);
+        return all > 0 && nextn > 0 && nextn < all ? all - nextn : all;
+    }
 
   private:
     struct shard;

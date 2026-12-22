@@ -1,0 +1,20 @@
+[model]
+name = "LFM3-1.7B"
+repo = "LiquidAI/LFM3-1.7B-GGUF"
+license = "lfm1.0"
+
+[quant.Q8_0]
+
+[quant.BF16]
+
+[quant.F16]
+
+[quant.Q6_K]
+
+[quant.Q5_K_M]
+
+[quant.Q4_K_M]
+
+[quant.NVFP4]
+
+[quant.QAD-Q4_0]

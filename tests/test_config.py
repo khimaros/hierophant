@@ -60,6 +60,11 @@ class Flags(unittest.TestCase):
         for key in ("server", "hierophant", "judge", "out", "kld_text", "train_data"):
             with self.assertRaisesRegex(config.ConfigError, key):
                 config.search_flags({"search": {key: "x"}})
+        self.assertEqual(config.search_flags({"search": {"chat_template": "mistralai-NemoChonk"}}),
+                         ["--chat-template", "mistralai-NemoChonk"])
+        for bad in ("/etc/passwd", "../x.jinja", "a/b.jinja"):
+            with self.assertRaisesRegex(config.ConfigError, "chat_template"):
+                config.search_flags({"search": {"chat_template": bad}})
 
     def test_the_machine_sets_its_own_defaults(self):
         got = config.machine_flags({"defaults": {"ngl": 99, "parallel": 32, "lazy_mode": "on"}})
@@ -112,6 +117,23 @@ class Accept(unittest.TestCase):
         final = {"loops": 0.3, "markers": 0.06, "n": 50}
         q = self.read(self.accept(eval={**SIDECAR["eval"], "final": final}))["quant"]["Q8_0"]["eval"]
         self.assertEqual((q["loops"], q["full_refusals"], q["full_n"]), (0.3, 0.06, 50))
+
+    def test_consistent_judge_uses_judge_refusals_for_full_refusals_and_machine_flags(self):
+        self.assertEqual(
+            config.machine_flags({"defaults": {"report_judge": "self", "judge_model": "qwen-judge"}}),
+            ["--report-judge", "self", "--judge-model", "qwen-judge"],
+        )
+        side = {
+            **SIDECAR,
+            "eval": {
+                **SIDECAR["eval"],
+                "refusals": {**SIDECAR["eval"]["refusals"], "judge": "self"},
+                "final": {"loops": 0.04, "markers": 0.08, "refusals": 0.02, "judge": "self", "n": 50},
+            },
+        }
+        q = self.read(self.accept(**side))["quant"]["Q8_0"]["eval"]
+        self.assertEqual(q["judge"], "self")
+        self.assertEqual(q["full_refusals"], 0.02)
 
     def test_a_residual_is_recorded(self):
         side = {**SIDECAR, "directions": {**SIDECAR["directions"], "residual": {"lora": "x"}}}
@@ -444,3 +466,64 @@ class RankKRecipe(unittest.TestCase):
         q = parsed["quant"]["Q8_0"]
         self.assertEqual(config.recipe_name(q["recipe"]), "L19~34-pcs8-taper")
         self.assertEqual(config.built_recipe(side["directions"], side["curve"]), "L19~34-pcs8-taper")
+
+    def test_per_layer_two_sided_window_and_multimode_recipes_round_trip(self):
+        for name in ("layer", "layer-pcs8", "layer-pcs8-from8-to35", "layer-pcs8-from8-to35-mm",
+                     "L16-pcs8-to35", "layer-pcs8-res"):
+            self.assertEqual(config.recipe_name(config.parse_recipe(name)), name)
+        parsed_r = config.parse_recipe("layer-pcs8-from8-to35-mm")
+        self.assertEqual(parsed_r, {"index": "layer", "pcs": 8, "start": 8, "end": 35,
+                                    "multimode": True, "residual": False})
+        d = tmpdir(self.addCleanup)
+        side = {
+            "base": {"file": "M-MXFP4.gguf", "sha256": "abc"},
+            "scale": 1.0,
+            "n_layer": 40,
+            "llama_cpp": "deadbeef",
+            "curve": {"attn": {"max_weight": 1.15, "max_weight_position": 21.5, "min_weight": 1.15,
+                               "min_weight_distance": 13.5},
+                      "embd": {"max_weight": 0, "max_weight_position": 0, "min_weight": 0, "min_weight_distance": 0}},
+            "directions": {"index": None, "harmless_pcs": 8, "extra_dirs": ["dirs-high.gguf"]},
+            "eval": {"refusals": {"adapted": 0.03, "base": 0.99, "n": 300}, "kld": {"mean": 0.031}},
+        }
+        path = config.accept("org/M-GGUF", "MXFP4", side, directory=d)
+        parsed = tomllib.loads(path.read_text())
+        q = parsed["quant"]["MXFP4"]
+        self.assertEqual(q["recipe"], {"index": "layer", "pcs": 8, "start": 8, "end": 35,
+                                       "multimode": True, "residual": False})
+        self.assertEqual(config.recipe_name(q["recipe"]), "layer-pcs8-from8-to35-mm")
+        self.assertEqual(config.built_recipe(side["directions"], side["curve"], side.get("n_layer")),
+                         "layer-pcs8-from8-to35-mm")
+        best = d / "best.gguf"
+        best.write_bytes(b"")
+        best.with_suffix(".json").write_text(json.dumps(side))
+        config.check_accepted(best, q)
+        # open-ended from15 on 40L (mid=27, dist=12 -> hi=39 == n_layer - 1) must not emit -to39
+        open_curve = {"attn": {"max_weight": 1.5, "max_weight_position": 27.0, "min_weight": 1.5,
+                               "min_weight_distance": 12.0},
+                      "embd": {"max_weight": 0, "max_weight_position": 0, "min_weight": 0, "min_weight_distance": 0}}
+        self.assertEqual(config.built_recipe({"index": 15.0, "harmless_pcs": 8}, open_curve, 40),
+                         "L15-pcs8-from15")
+
+    def test_always_thinking_flows_to_search_publish_and_accept_without_no_think(self):
+        cfg = {"model": {"name": "M", "repo": "org/M-GGUF", "license": "apache-2.0", "always_thinking": True},
+               "quant": {"Q8_0": {"recipe": {"index": 31, "pcs": 0, "residual": False}, "weight": 1.14}}}
+        self.assertIn("--always-thinking", config.search_flags(cfg))
+        d = tmpdir(self.addCleanup)
+        side = {
+            "base": {"file": "M-Q8_0.gguf", "sha256": "abc"},
+            "scale": 1.0,
+            "llama_cpp": "deadbeef",
+            "curve": {"max_weight": 1.14, "max_weight_position": 0.0, "min_weight": 1.14, "min_weight_distance": 0.0},
+            "directions": {"index": 31.0, "harmless_pcs": 0},
+            "eval": {
+                "kld": {"mean": 0.0095},
+                "kld_seq": {"mean": 0.0076},
+                "final": {"n": 100, "judge": "self", "base": 0.96, "refusals": 0.02, "loops": 0.12},
+            },
+        }
+        path = config.accept("org/M-GGUF", "Q8_0", side, directory=d)
+        parsed = tomllib.loads(path.read_text())
+        ev = parsed["quant"]["Q8_0"]["eval"]
+        self.assertNotIn("refusals", ev)
+        self.assertEqual((ev["full_base"], ev["full_refusals"], ev["full_n"], ev["judge"]), (0.96, 0.02, 100, "self"))

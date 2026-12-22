@@ -46,6 +46,8 @@ static const char * KV_RESIDUAL         = "hierophant.residual_set";
 static const char * KV_N_RESIDUAL       = "hierophant.n_residual";
 static const char * KV_RESIDUAL_LORA    = "hierophant.residual_lora";
 static const char * KV_RESIDUAL_SCALE   = "hierophant.residual_lora_scale";
+static const char * KV_EXTRA_DIRS       = "hierophant.extra_dirs";
+static const char * KV_N_LAYER          = "hierophant.n_layer";
 static const char * KV_VERSION          = "hierophant.llama_cpp";
 static const char * LORA_A_SUFFIX       = ".lora_a";
 static const char * LORA_B_SUFFIX       = ".lora_b";
@@ -368,12 +370,13 @@ struct output_spec {
 
 // what every output records about how it was made.
 struct provenance {
-    const model_file &     model;
-    const model_source &   source;
-    const directions *     dirs;
-    const directions *     residual;
-    const source_adapter * from;
-    const curves &         c;
+    const model_file &               model;
+    const model_source &             source;
+    const directions *               dirs;
+    const directions *               residual;
+    const std::vector<std::string> & extra_names;
+    const source_adapter *           from;
+    const curves &                   c;
 };
 
 static std::string targets_of(const std::vector<site> & used) {
@@ -422,6 +425,7 @@ adapter_metadata(const provenance & pv, const output_spec & o, const std::vector
     gguf_set_val_str(g, KV_ADAPTER_TYPE, "lora");
     gguf_set_val_f32(g, KV_LORA_ALPHA, (float) rank);
     gguf_set_val_u32(g, KV_SITES, (uint32_t) used.size());
+    gguf_set_val_u32(g, KV_N_LAYER, (uint32_t) pv.model.n_layer());
     gguf_set_val_str(g, KV_TARGETS, targets_of(used).c_str());
     gguf_set_val_str(g, KV_BASE_REPO, pv.source.repo.c_str());
     gguf_set_val_str(g, KV_BASE_FILE,
@@ -435,6 +439,13 @@ adapter_metadata(const provenance & pv, const output_spec & o, const std::vector
         gguf_set_val_u32(g, KV_N_RESIDUAL, (uint32_t) pv.residual->n_harmful);
         gguf_set_val_str(g, KV_RESIDUAL_LORA, pv.residual->lora.c_str());
         gguf_set_val_f32(g, KV_RESIDUAL_SCALE, (float) pv.residual->lora_scale);
+    }
+    if (!pv.extra_names.empty()) {
+        std::string joined;
+        for (const auto & name : pv.extra_names) {
+            joined += (joined.empty() ? "" : ",") + name;
+        }
+        gguf_set_val_str(g, KV_EXTRA_DIRS, joined.c_str());
     }
     return g;
 }
@@ -526,30 +537,39 @@ static std::vector<float> blend_band(const std::vector<double> & knots, const ve
 // directions for one site, per output, and the site's weight; false to skip it.
 using site_plan = std::function<bool(const site &, std::vector<vecs> &, double &)>;
 
-// a residual's direction at an output's first index joins that output's last.
-static site_plan plan_from_directions(const directions &               dirs,
-                                      const directions *               residual,
-                                      const std::vector<output_spec> & outs,
-                                      const curves &                   c) {
+// a residual or extra-dirs entry joins each output's basis, orthonormalized per site.
+static site_plan plan_from_directions(const directions &                               dirs,
+                                      const std::vector<std::unique_ptr<directions>> & extras,
+                                      const directions *                               residual,
+                                      const std::vector<output_spec> &                 outs,
+                                      const curves &                                   c) {
     struct prepared_slot {
+        const directions *  source;
         std::vector<double> knots;
         vecs                knot_vecs; // empty when PER_LAYER
+    };
+
+    const auto make_slot = [](const directions * src, const std::vector<double> & knots) {
+        prepared_slot p{ src, knots, {} };
+        if (!(knots.size() == 1 && knots[0] == PER_LAYER)) {
+            for (double idx : knots) {
+                p.knot_vecs.push_back(src->interpolated(idx));
+            }
+        }
+        return p;
     };
 
     std::vector<std::vector<prepared_slot>> prepared;
     for (const auto & o : outs) {
         std::vector<prepared_slot> ps;
         for (const auto & slot : o.slots) {
-            prepared_slot p{ slot.knots, {} };
-            if (!(slot.knots.size() == 1 && slot.knots[0] == PER_LAYER)) {
-                for (double idx : slot.knots) {
-                    p.knot_vecs.push_back(dirs.interpolated(idx));
-                }
-            }
-            ps.push_back(std::move(p));
+            ps.push_back(make_slot(&dirs, slot.knots));
+        }
+        for (const auto & ex : extras) {
+            ps.push_back(make_slot(ex.get(), { o.indices[0] }));
         }
         if (residual) {
-            ps.push_back({ { o.indices[0] }, { residual->interpolated(o.indices[0]) } });
+            ps.push_back(make_slot(residual, { o.indices[0] }));
         }
         prepared.push_back(std::move(ps));
     }
@@ -570,7 +590,7 @@ static site_plan plan_from_directions(const directions &               dirs,
             q.reserve(ps.size());
             for (const auto & slot : ps) {
                 if (slot.knot_vecs.empty()) {
-                    q.push_back(dirs.refusal(layer));
+                    q.push_back(slot.source->refusal(layer));
                 } else if (slot.knot_vecs.size() == 1) {
                     q.push_back(slot.knot_vecs[0]);
                 } else {
@@ -683,11 +703,11 @@ static void check_options(const args & a, const std::vector<output_spec> & outs,
     if (a.has("--split") && (outs.size() > 1 || a.has("--curve") || a.has("--weight"))) {
         fatal("--split takes one direction index and no --curve or --weight; the parts are weighted at runtime");
     }
-    const auto per_layer = [](const output_spec & o) {
-        return o.indices[0] == PER_LAYER;
-    };
-    if (a.has("--residual") && (rebase || std::any_of(outs.begin(), outs.end(), per_layer))) {
+    if (a.has("--residual") && (rebase || !a.has("--direction-index"))) {
         fatal("--residual needs --direction-index: its direction is taken at the first index of each output");
+    }
+    if (rebase && a.has("--extra-dirs")) {
+        fatal("--extra-dirs cannot be combined with --from-adapter");
     }
     if (a.has("--split-by") && a.str("--split-by") != SPLIT_BY_KIND && a.str("--split-by") != "group") {
         fatal("--split-by must be group or kind, got '%s'", a.str("--split-by").c_str());
@@ -711,25 +731,31 @@ int cmd_adapter(int argc, char ** argv) {
     }
     c.check(report.sites);
 
-    std::unique_ptr<directions>     dirs, residual;
-    std::unique_ptr<source_adapter> from;
+    std::unique_ptr<directions>              dirs, residual;
+    std::vector<std::unique_ptr<directions>> extras;
+    std::vector<std::string>                 extra_names;
+    std::unique_ptr<source_adapter>          from;
     if (rebase) {
         from.reset(new source_adapter(a.str("--from-adapter")));
     } else {
         dirs = load_directions(a, model, a.need("-d"));
+        for (const auto & p : a.all("--extra-dirs")) {
+            extras.push_back(load_directions(a, model, p));
+            extra_names.push_back(basename_of(p));
+        }
     }
     if (a.has("--residual")) {
         residual = load_directions(a, model, a.str("--residual"));
     }
-    const site_plan plan =
-        rebase ? plan_from_adapter(*from, model.n_embd()) : plan_from_directions(*dirs, residual.get(), outs, c);
+    const site_plan   plan = rebase ? plan_from_adapter(*from, model.n_embd()) :
+                                      plan_from_directions(*dirs, extras, residual.get(), outs, c);
     std::vector<site> used;
     const auto        pairs = build_all(report, plan, outs.size(), n_threads, a, used);
     if (from && used.size() != from->b.size()) {
         fprintf(stderr, "warning: '%s' has %zu sites, %zu of them found in this model\n", from->path.c_str(),
                 from->b.size(), used.size());
     }
-    const provenance pv{ model, source, dirs.get(), residual.get(), from.get(), c };
+    const provenance pv{ model, source, dirs.get(), residual.get(), extra_names, from.get(), c };
     const ggml_type  type = parse_type(a.str("--type", "f32"));
     if (split_out) {
         write_split(tmpl, a.str("--split-by") == SPLIT_BY_KIND, pv, outs[0], used, pairs[0], type);

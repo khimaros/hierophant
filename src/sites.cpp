@@ -14,8 +14,8 @@ static const char * OUTPUT_HEAD   = "output.weight";
 // hyper-connections each stream adds a per-token scalar multiple of the
 // block output, so ablating these still keeps every stream clean.
 static const std::set<std::string> WRITER_KINDS = {
-    "attn_output", "attn_output_b",   "ffn_down",          "ffn_down_exps", "ffn_down_shexp",     "ffn_down_chexps",
-    "ssm_out",     "time_mix_output", "channel_mix_value", "ple_value",     "shortconv.out_proj",
+    "attn_output",   "attn_output_b", "ffn_down",        "ffn_down_exps",     "ffn_down_shexp", "ffn_down_chexps",
+    "ffn_latent_up", "ssm_out",       "time_mix_output", "channel_mix_value", "ple_value",      "shortconv.out_proj",
 };
 
 static const std::set<std::string> ATTN_KINDS = {
@@ -66,7 +66,8 @@ site_report find_sites(const model_file & model, const std::vector<std::string> 
     const auto want = [&](const std::string & k) {
         return wanted.empty() || wanted.count(k);
     };
-    const int64_t n_embd = model.n_embd();
+    const int64_t n_embd  = model.n_embd();
+    const int64_t n_layer = model.n_layer();
 
     site_report                r;
     std::map<std::string, int> post_norms;
@@ -77,6 +78,9 @@ site_report find_sites(const model_file & model, const std::vector<std::string> 
         int         layer;
         std::string kind, leaf;
         if (!parse_block_name(t.name, layer, kind, leaf)) {
+            continue;
+        }
+        if (n_layer > 0 && layer >= n_layer) {
             continue;
         }
         if (kind == PLE_CONV_KIND && leaf == "weight") {

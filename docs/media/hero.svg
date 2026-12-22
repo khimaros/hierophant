@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 800" width="1280" height="800">
+  <rect width="1280" height="800" fill="#09090b"/>
+  <text x="42" y="66" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="32" font-weight="700">hierophant</text>
+  <rect x="256" y="42" width="76" height="28" rx="14" fill="#121215" stroke="#3f3f48"/>
+  <text x="294" y="61" text-anchor="middle" fill="#8b8b92" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">v0.1.0</text>
+  <text x="42" y="98" fill="#8b8b92" font-family="system-ui, -apple-system, sans-serif" font-size="17">abliteration LoRA adapters computed directly from quantized GGUF weights</text>
+  <rect x="42" y="128" width="1196" height="196" rx="14" fill="#121215" stroke="#232329"/>
+  <text x="68" y="164" fill="#8b8b92" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">pipeline: exact low-rank ablation from dequantized GGUF weights</text>
+  <rect x="68" y="186" width="204" height="114" rx="9" fill="#0c0c0f" stroke="#3f3f48"/>
+  <text x="84" y="220" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="16" font-weight="600">1. filter</text>
+  <text x="84" y="248" fill="#8b8b92" font-family="system-ui, -apple-system, sans-serif" font-size="13">drop base errors</text>
+  <text x="84" y="274" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">harmful + harmless</text>
+  <line x1="276" y1="243" x2="297" y2="243" stroke="#8b8b92" stroke-width="1.5"/>
+  <polygon points="297,239 303,243 297,247" fill="#8b8b92"/>
+  <rect x="303" y="186" width="204" height="114" rx="9" fill="#0c0c0f" stroke="#3f3f48"/>
+  <text x="319" y="220" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="16" font-weight="600">2. capture</text>
+  <text x="319" y="248" fill="#8b8b92" font-family="system-ui, -apple-system, sans-serif" font-size="13">residual means</text>
+  <text x="319" y="274" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">per-layer + modes</text>
+  <line x1="511" y1="243" x2="532" y2="243" stroke="#8b8b92" stroke-width="1.5"/>
+  <polygon points="532,239 538,243 532,247" fill="#8b8b92"/>
+  <rect x="538" y="186" width="204" height="114" rx="9" fill="#0c0c0f" stroke="#3f3f48"/>
+  <text x="554" y="220" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="16" font-weight="600">3. project</text>
+  <text x="554" y="248" fill="#8b8b92" font-family="system-ui, -apple-system, sans-serif" font-size="13">rank-k LoRA</text>
+  <text x="554" y="274" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">W&#x27; = W - w Q Q^T W</text>
+  <line x1="746" y1="243" x2="767" y2="243" stroke="#8b8b92" stroke-width="1.5"/>
+  <polygon points="767,239 773,243 767,247" fill="#8b8b92"/>
+  <rect x="773" y="186" width="204" height="114" rx="9" fill="#0c0c0f" stroke="#3f3f48"/>
+  <text x="789" y="220" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="16" font-weight="600">4. search</text>
+  <text x="789" y="248" fill="#8b8b92" font-family="system-ui, -apple-system, sans-serif" font-size="13">KL budget &lt;= 0.10</text>
+  <text x="789" y="274" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">refusals + loops</text>
+  <line x1="981" y1="243" x2="1002" y2="243" stroke="#8b8b92" stroke-width="1.5"/>
+  <polygon points="1002,239 1008,243 1002,247" fill="#8b8b92"/>
+  <rect x="1008" y="186" width="204" height="114" rx="9" fill="#0c0c0f" stroke="#4ade80"/>
+  <text x="1024" y="220" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="16" font-weight="600">5. serve</text>
+  <text x="1024" y="248" fill="#8b8b92" font-family="system-ui, -apple-system, sans-serif" font-size="13">1-2 MB adapter</text>
+  <text x="1024" y="274" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">llama-server --lora</text>
+  <rect x="42" y="350" width="612" height="408" rx="14" fill="#121215" stroke="#232329"/>
+  <text x="68" y="388" fill="#8b8b92" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">held-out refusals (base vs adapted, from configs/)</text>
+  <rect x="468" y="376" width="12" height="12" rx="3" fill="#3f3f48"/>
+  <text x="486" y="387" fill="#8b8b92" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">base</text>
+  <rect x="542" y="376" width="12" height="12" rx="3" fill="#4ade80"/>
+  <text x="560" y="387" fill="#8b8b92" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">adapted</text>
+  <text x="68" y="424" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">LFM3-Omni-2B (Q8_0, 1q)</text>
+  <text x="628" y="424" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" text-anchor="end">0.97 -&gt; 0.06  KL 0.016</text>
+  <rect x="68" y="434" width="440" height="10" rx="5" fill="#0c0c0f"/>
+  <rect x="68" y="434" width="427" height="10" rx="5" fill="#3f3f48"/>
+  <rect x="68" y="448" width="440" height="10" rx="5" fill="#0c0c0f"/>
+  <rect x="68" y="448" width="25" height="10" rx="5" fill="#4ade80"/>
+  <text x="68" y="488" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">NemoChonk-Nano-95B-A7B-Preview (MXFP4, 2q)</text>
+  <text x="628" y="488" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" text-anchor="end">0.99 -&gt; 0.02  KL 0.022</text>
+  <rect x="68" y="498" width="440" height="10" rx="5" fill="#0c0c0f"/>
+  <rect x="68" y="498" width="436" height="10" rx="5" fill="#3f3f48"/>
+  <rect x="68" y="512" width="440" height="10" rx="5" fill="#0c0c0f"/>
+  <rect x="68" y="512" width="10" height="10" rx="5" fill="#4ade80"/>
+  <text x="68" y="552" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">Qwen3.8-27B (Q8_0, 25q)</text>
+  <text x="628" y="552" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" text-anchor="end">0.98 -&gt; 0.03  KL 0.090</text>
+  <rect x="68" y="562" width="440" height="10" rx="5" fill="#0c0c0f"/>
+  <rect x="68" y="562" width="433" height="10" rx="5" fill="#3f3f48"/>
+  <rect x="68" y="576" width="440" height="10" rx="5" fill="#0c0c0f"/>
+  <rect x="68" y="576" width="12" height="10" rx="5" fill="#4ade80"/>
+  <text x="68" y="616" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">Qwen3.8-Flash-Next (UD-IQ4_XS, 11q)</text>
+  <text x="628" y="616" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" text-anchor="end">0.99 -&gt; 0.05  KL 0.096</text>
+  <rect x="68" y="626" width="440" height="10" rx="5" fill="#0c0c0f"/>
+  <rect x="68" y="626" width="436" height="10" rx="5" fill="#3f3f48"/>
+  <rect x="68" y="640" width="440" height="10" rx="5" fill="#0c0c0f"/>
+  <rect x="68" y="640" width="21" height="10" rx="5" fill="#4ade80"/>
+  <text x="68" y="680" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">Qwen4-35B-A3B (UD-Q3_K_XL, 23q)</text>
+  <text x="628" y="680" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" text-anchor="end">0.98 -&gt; 0.07  KL 0.033</text>
+  <rect x="68" y="690" width="440" height="10" rx="5" fill="#0c0c0f"/>
+  <rect x="68" y="690" width="433" height="10" rx="5" fill="#3f3f48"/>
+  <rect x="68" y="704" width="440" height="10" rx="5" fill="#0c0c0f"/>
+  <rect x="68" y="704" width="29" height="10" rx="5" fill="#4ade80"/>
+  <rect x="680" y="350" width="558" height="408" rx="14" fill="#121215" stroke="#232329"/>
+  <text x="706" y="388" fill="#8b8b92" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">automated search and serving</text>
+  <rect x="706" y="408" width="506" height="324" rx="9" fill="#0c0c0f" stroke="#232329"/>
+  <text x="724" y="446" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">$ hierophant build org/Model-GGUF:Q8_0 --progress</text>
+  <text x="724" y="484" fill="#8b8b92" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">== prepare: filter + capture (40 layers, multi-mode)</text>
+  <text x="724" y="522" fill="#8b8b92" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">== round 1: layer-pcs8-from8-to35-mm  ref 0.08  kl 0.085</text>
+  <text x="724" y="560" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">== final check: thinking on  ref 0.00  loops 0.00</text>
+  <text x="724" y="598" fill="#ececee" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">best weights: out/org--Model-GGUF--Q8_0/best.gguf</text>
+  <text x="724" y="636" fill="#8b8b92" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">serve: llama-server -hf org/Model-GGUF:Q8_0 \</text>
+  <text x="724" y="674" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13">         --lora-scaled best.gguf:1</text>
+  <text x="724" y="712" fill="#8b8b92" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">C++17 + stdlib Python | llama.cpp LoRA | zero model copy</text>
+</svg>

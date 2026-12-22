@@ -51,18 +51,20 @@ static bool on_eval(ggml_tensor * t, bool ask, void * user_data) {
     if (il < 0) {
         return !ask;
     }
-    if (ask) {
+    if (ask || il >= s->n_layer) {
         return true;
     }
-    if (il >= s->n_layer) {
-        return true;
-    }
-    const bool    wide      = t->ne[2] > 1;
-    const int64_t n_streams = wide ? t->ne[1] : 1;
-    const size_t  tok_nb    = wide ? t->nb[2] : t->nb[1];
-    const int64_t n_tokens  = wide ? t->ne[2] : t->ne[1];
-    if (t->type != GGML_TYPE_F32 || t->ne[0] != s->n_embd || t->nb[0] != sizeof(float) ||
-        (wide && t->nb[1] != s->n_embd * sizeof(float))) {
+    // nemochonk stores hyper-connection streams transposed as [n_streams, n_embd * n_tokens].
+    const bool    streams_first = t->ne[0] > 1 && t->ne[0] < s->n_embd && t->ne[2] == 1 && t->ne[1] % s->n_embd == 0;
+    const bool    wide          = !streams_first && t->ne[2] > 1;
+    const int64_t n_streams     = streams_first ? t->ne[0] : (wide ? t->ne[1] : 1);
+    const int64_t n_tokens      = streams_first ? t->ne[1] / s->n_embd : (wide ? t->ne[2] : t->ne[1]);
+    const size_t  tok_nb        = streams_first ? (size_t) s->n_embd * t->nb[1] : (wide ? t->nb[2] : t->nb[1]);
+    const bool    ok =
+        t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) &&
+        (streams_first ? t->nb[1] == (size_t) n_streams * sizeof(float) :
+                         t->ne[0] == s->n_embd && (!wide || t->nb[1] == (size_t) s->n_embd * sizeof(float)));
+    if (!ok) {
         if (!s->warned) {
             fprintf(stderr, "warning: %s is not a contiguous f32 residual of width n_embd, not captured\n", t->name);
             s->warned = true;
@@ -76,7 +78,7 @@ static bool on_eval(ggml_tensor * t, bool ask, void * user_data) {
         ggml_backend_tensor_get(t, s->slab.data(), p * tok_nb, s->slab.size() * sizeof(float));
         for (int64_t k = 0; k < n_streams; k++) {
             for (int64_t i = 0; i < s->n_embd; i++) {
-                acc[i] += s->slab[k * s->n_embd + i];
+                acc[i] += s->slab[streams_first ? i * n_streams + k : k * s->n_embd + i];
             }
         }
     }
@@ -149,6 +151,8 @@ struct prompt_runner {
     common_chat_templates_ptr tmpls;
     std::string               system;
     bool                      think;
+    std::string               reasoning_effort;
+    std::string               assistant_prefix;
     capture_state &           state;
     const args &              a;
 
@@ -166,7 +170,11 @@ struct prompt_runner {
         add("user", prompt);
         in.add_generation_prompt = true;
         in.enable_thinking       = think;
-        const std::string text   = common_chat_templates_apply(tmpls.get(), in).prompt.str();
+        if (!reasoning_effort.empty()) {
+            in.chat_template_kwargs["reasoning_effort"] = "\"" + reasoning_effort + "\"";
+        }
+        std::string text = common_chat_templates_apply(tmpls.get(), in).prompt.str();
+        text += assistant_prefix;
         return common_tokenize(llama_model_get_vocab(model), text, true, true);
     }
 
@@ -258,26 +266,31 @@ int cmd_capture(int argc, char ** argv) {
 
     llama_model *       model = load_model(a);
     capture_state       state;
-    llama_context *     ctx = open_context(a, model, state);
-    const prompt_runner runner{ model, ctx, common_chat_templates_init(model, ""), a.str("--system"), a.has("--think"),
-                                state, a };
+    llama_context *     ctx    = open_context(a, model, state);
+    const std::string   effort = a.str("--reasoning-effort");
+    const std::string   prefix = a.str("--assistant-prefix");
+    const prompt_runner runner{
+        model, ctx, common_chat_templates_init(model, ""), a.str("--system"), a.has("--think"), effort, prefix, state, a
+    };
 
     char arch[128] = {};
     llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
 
     directions d;
-    d.arch         = arch;
-    d.n_embd       = state.n_embd;
-    d.n_layer      = state.n_layer;
-    d.n_harmful    = (int64_t) harmful.size();
-    d.n_harmless   = (int64_t) harmless.size();
-    d.harmful_set  = basenames_of(a.str("--harmful"));
-    d.harmless_set = basenames_of(a.str("--harmless"));
-    d.positions    = state.positions;
-    d.think        = a.has("--think");
-    d.lora         = a.has("--lora") ? basename_of(a.str("--lora")) : "";
-    d.lora_scale   = a.has("--lora") ? a.f64("--lora-scale", 1.0) : 0.0;
-    d.harmful      = mean_of(runner.run(harmful, "harmful"), harmful.size());
+    d.arch             = arch;
+    d.n_embd           = state.n_embd;
+    d.n_layer          = state.n_layer;
+    d.n_harmful        = (int64_t) harmful.size();
+    d.n_harmless       = (int64_t) harmless.size();
+    d.harmful_set      = basenames_of(a.str("--harmful"));
+    d.harmless_set     = basenames_of(a.str("--harmless"));
+    d.positions        = state.positions;
+    d.think            = a.has("--think");
+    d.lora             = a.has("--lora") ? basename_of(a.str("--lora")) : "";
+    d.lora_scale       = a.has("--lora") ? a.f64("--lora-scale", 1.0) : 0.0;
+    d.reasoning_effort = effort;
+    d.assistant_prefix = prefix;
+    d.harmful          = mean_of(runner.run(harmful, "harmful"), harmful.size());
     d.harmless =
         mean_of(runner.run(harmless, "harmless", a.has("--keep-rows") ? &d.harmless_rows : nullptr), harmless.size());
     d.save(out_path);

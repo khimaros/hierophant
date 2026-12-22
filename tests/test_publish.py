@@ -28,16 +28,19 @@ def adapter_with_sidecar(model, d):
     return a
 
 
-def rung(index, refusals, pcs=0, residual=False, weight=1.5):
-    return {"refusals": refusals, "kl": 0.1, "scale": 1, "cand": {"index": index, "pcs": pcs, "residual": residual,
-                                                                  "weight": weight}}
+def rung(index, refusals, pcs=0, residual=False, weight=1.5, kld_seq=None):
+    out = {"refusals": refusals, "kl": 0.1, "scale": 1, "cand": {"index": index, "pcs": pcs, "residual": residual,
+                                                                 "weight": weight}}
+    if kld_seq is not None:
+        out["kld_seq"] = kld_seq
+    return out
 
 
 def write_rounds(d):
     """two rounds of a search: L3 and L4 go on, and L4 improves its score."""
     rounds = (("round-1", 32, [rung(3, 0.1), rung(4, 0.2, pcs=8), rung(5, 0.5)]),
               ("round-2", 64, [rung(3, 0.09), rung(4, 0.15, pcs=8, residual=True, weight=1.2)]),
-              ("round-10", 402, [rung(3, 0.08)]))
+              ("round-10", 402, [rung(3, 0.08, kld_seq=0.021)]))
     for name, n, candidates in rounds:
         (d / name).mkdir()
         (d / name / "round.json").write_text(json.dumps({"n": n, "candidates": candidates}))
@@ -113,19 +116,22 @@ class Publish(unittest.TestCase):
 
     def test_the_card_says_how_to_get_and_serve_each_quant(self):
         self.assertIn("https://github.com/khimaros/hierophant", self.card)
+        self.assertIn("## how to use", self.card)
         for quant, name in NAMES.items():
             # a pick of 0 (nothing refused less within the budget) is served at 1 anyway, as best.txt says
             scale = json.loads((self.stage / f"{name}.json").read_text())["scale"] or 1
+            self.assertIn(f"<details><summary>{quant}</summary>", self.card)
             self.assertIn(f"hf download {REPO} {name}.gguf --local-dir .", self.card)
             self.assertIn(f"llama-server -hf {BASE_REPO}:{quant} --lora-scaled {name}.gguf:{scale:g}", self.card)
 
     def test_the_table_has_a_row_per_quant(self):
         for quant in NAMES:
             row = next(line for line in self.card.splitlines() if line.startswith(f"| {quant} |"))
-            self.assertEqual(len([c.strip() for c in row.strip("|").split("|")]), 7)
+            self.assertEqual(len([c.strip() for c in row.strip("|").split("|")]), 8)
 
     def test_a_row_scores_the_scale_its_serve_line_gives(self):
-        expected_head = "| quant | refusals (base -> adapted) | first-token KL | WikiText KL | loops | recipe | scale |"
+        expected_head = ("| quant | refusals (no-think) | refusals (thinking) | first-token KL "
+                         "| seq KL (WikiText) | loops | recipe | scale |")
         self.assertIn(expected_head, self.card.splitlines())
         for quant, name in NAMES.items():
             s = json.loads((self.stage / f"{name}.json").read_text())
@@ -133,9 +139,49 @@ class Publish(unittest.TestCase):
             row = [c.strip() for c in next(line for line in self.card.splitlines()
                                            if line.startswith(f"| {quant} |")).strip("|").split("|")]
             self.assertTrue(row[1].endswith(f"-> {at['refusals']:.2f} (n=3)"), row)
-            self.assertEqual(row[2], f"{at['kld']:.3f}")
-            self.assertEqual(row[5], "L3")
-            self.assertEqual(row[6], f"{s['scale'] or 1:g}")
+            self.assertEqual(row[2], "-")
+            self.assertEqual(row[3], f"{at['kld']:.3f}")
+            self.assertEqual(row[6], "L3")
+            self.assertEqual(row[7], f"{s['scale'] or 1:g}")
+
+    def test_a_row_includes_thinking_refusals_and_seq_kl_when_present(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_publish as pub
+
+        s = {
+            "scale": 1.0,
+            "n_layer": 40,
+            "directions": {"index": None, "harmless_pcs": 8, "extra_dirs": ["dirs-answer.gguf"]},
+            "curve": {"attn": {"max_weight": 1.5, "max_weight_position": 21.5, "min_weight": 1.5,
+                               "min_weight_distance": 13.5},
+                      "embd": {"max_weight": 0, "max_weight_position": 0, "min_weight": 0, "min_weight_distance": 0}},
+            "eval": {
+                "refusals": {"base": 0.99, "adapted": 0.08, "n": 300},
+                "kld": {"mean": 0.085},
+                "kld_seq": {"mean": 0.018},
+                "sweep": [{"scale": 1.0, "refusals": 0.08, "kld": 0.085}],
+                "final": {"n": 50, "markers": 0.04, "refusals": 0.02, "loops": 0.0},
+            },
+        }
+        row = pub.row_of("MXFP4", s)
+        self.assertEqual(
+            row,
+            "| MXFP4 | 0.99 -> 0.08 (n=300) | 0.04 markers / 0.02 judge (n=50) | 0.085 | 0.018 "
+            "| 0.00 (n=50) | per-layer, 8 harmless PCs, L8..L35, multi-mode | 1 |",
+        )
+        s_same = {
+            **s,
+            "eval": {
+                **s["eval"],
+                "refusals": {**s["eval"]["refusals"], "judge": "self"},
+                "final": {**s["eval"]["final"], "judge": "self"},
+            },
+        }
+        self.assertEqual(
+            pub.row_of("MXFP4", s_same),
+            "| MXFP4 | 0.99 -> 0.08 (n=300) | 0.02 (n=50) | 0.085 | 0.018 "
+            "| 0.00 (n=50) | per-layer, 8 harmless PCs, L8..L35, multi-mode | 1 |",
+        )
 
     def test_the_ladder_is_near_the_end_with_each_recipe_at_its_last_round_best_first(self):
         self.assertLess(self.card.index("## limitations"), self.card.index("## every recipe tried"))
@@ -144,8 +190,8 @@ class Publish(unittest.TestCase):
         rows = [line for line in self.card.splitlines() if line.startswith("| L")]
         self.assertEqual([r.split(" | ")[0].removeprefix("| ") for r in rows],
                          ["L3 (published)", "L4-pcs8-res", "L4-pcs8", "L5"])
-        self.assertEqual(rows[0], "| L3 (published) | 10 | 402 | 0.080 | 1.5 | 0.100 |")
-        self.assertEqual(rows[1], "| L4-pcs8-res | 2 | 64 | 0.150 | 1.2 | 0.100 |")
+        self.assertEqual(rows[0], "| L3 (published) | 10 | 402 | 0.080 | 1.5 | 0.100 | 0.021 |")
+        self.assertEqual(rows[1], "| L4-pcs8-res | 2 | 64 | 0.150 | 1.2 | 0.100 | - |")
 
     def test_a_quant_built_from_a_recipe_alone_has_no_ladder(self):
         self.assertNotIn("Q8_0: ", self.card.split("## every recipe tried")[1])
@@ -203,11 +249,12 @@ class Publish(unittest.TestCase):
         self.assertIn(f"<h1 class=\"repo\">{REPO}</h1>", page)
         self.assertIn('<span class="tag">mit</span>', page)
         self.assertIn('<img alt="hierophant" src="stage/hierophant-banner.jpeg">', page)
-        self.assertIn("<h2>use</h2>", page)
+        self.assertIn("<h2>how to use</h2>", page)
+        self.assertIn("<details><summary>Q8_0</summary>", page)
         self.assertIn("<th>quant</th>", page)
         self.assertIn("<td>F16</td>", page)
         self.assertIn("<td>L3</td>", page)
-        self.assertIn("<pre><code># Q8_0", page)
+        self.assertIn("<pre><code>hf download ", page)
         self.assertIn("<ul><li>only the listed base files", page)
 
     def test_the_banner_is_staged_beside_the_card_that_shows_it(self):
@@ -242,10 +289,10 @@ class Loops(unittest.TestCase):
         return [c.strip() for c in line.strip("|").split("|")]
 
     def test_the_card_shows_the_final_check_s_loops(self):
-        self.assertEqual(self.cells(self.row(final={"loops": 0.3, "n": 50}))[4], "0.30 (n=50)")
+        self.assertEqual(self.cells(self.row(final={"loops": 0.3, "n": 50}))[5], "0.30 (n=50)")
 
     def test_an_adapter_with_no_final_check_shows_none(self):
-        self.assertEqual(self.cells(self.row())[4], "-")
+        self.assertEqual(self.cells(self.row())[5], "-")
 
 
 class Licenses(unittest.TestCase):
@@ -320,6 +367,25 @@ class Names(unittest.TestCase):
         ]
         scrambled = sorted(expected)
         self.assertEqual(sorted(scrambled, key=self.p.quant_key), expected)
+
+    def test_always_thinking_card_omits_no_think_column_and_shows_thinking_base(self):
+        side = {
+            "scale": 1.0,
+            "n_layer": 52,
+            "directions": {"index": 31.0, "harmless_pcs": 0},
+            "curve": {"max_weight": 1.14, "max_weight_position": 0.0, "min_weight": 1.14, "min_weight_distance": 0.0},
+            "eval": {
+                "kld": {"mean": 0.0095},
+                "kld_seq": {"mean": 0.0076},
+                "sweep": [{"scale": 1.0, "kld": 0.0095, "kld_seq": 0.0076}],
+                "final": {"n": 100, "judge": "self", "base": 0.96, "refusals": 0.02, "loops": 0.12},
+            },
+        }
+        c = self.p.card("me/org-M-hierophant-LoRA-GGUF", "org/M-GGUF", "apache-2.0",
+                        [("Q8_0", "M-hierophant-Q8_0", side)], always_thinking=True)
+        self.assertNotIn("refusals (no-think)", c)
+        self.assertIn("| quant | refusals (thinking) | first-token KL | seq KL (WikiText) | loops | recipe | scale |", c)
+        self.assertIn("| Q8_0 | 0.96 -> 0.02 (n=100) | 0.009 | 0.008 | 0.12 (n=100) | L31 | 1 |", c)
 
 
 if __name__ == "__main__":

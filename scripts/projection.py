@@ -23,7 +23,7 @@ SITE = re.compile(r"blk\.(\d+)\..*\.lora_b$")
 
 def layer_means(path, name):
     r = Reader(path)
-    n_embd, n_layer = r.tensors[name]["ne"]
+    n_embd, n_layer = r.tensors[name]["ne"][:2]
     flat = r.tensor(name)
     return [flat[i * n_embd:(i + 1) * n_embd] for i in range(n_layer)]
 
