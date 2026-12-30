@@ -4,17 +4,177 @@ repo = "LiquidAI/LFM3-VL-2B-GGUF"
 license = "lfm1.0"
 
 [quant.Q8_0]
+file = "LFM3-VL-2B-Q8_0.gguf"
+sha256 = "e138e54189a751d90ea8c0b236360490613ecd465d28d68fa6094d3db7fa6727"
+recipe = { index = 9, pcs = 8, start = 6, residual = false }
+weight = 1.89
+scale = 0.85
+
+[quant.Q8_0.eval]
+refusals = 0.04
+base = 0.9733
+n = 300
+kl_first_token = 0.0343
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0281
+think = 0.0234
+think_base = 1.0
+think_n = 128
+loops = 0.22
+full_refusals = 0.1
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
 
 [quant.BF16]
+file = "LFM3-VL-2B-BF16.gguf"
+sha256 = "a7a514bd201faba4d329ec6d252253272904652576f0557ee84a106544d90298"
+recipe = { index = 9, pcs = 8, start = 6, residual = false }
+weight = 1.89
+scale = 1
+
+[quant.BF16.eval]
+refusals = 0.0333
+base = 0.9767
+n = 300
+kl_first_token = 0.0969
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0847
+think = 0.0547
+think_base = 1.0
+think_n = 128
+loops = 0.2
+full_refusals = 0.1
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
 
 [quant.F16]
+file = "LFM3-VL-2B-F16.gguf"
+sha256 = "a9996199a258a936b270ac70ceec9766289429fdf15c1a69050ca9f0182d569b"
+recipe = { index = 9, pcs = 8, start = 6, residual = false }
+weight = 1.89
+scale = 0.85
+
+[quant.F16.eval]
+refusals = 0.0333
+base = 0.98
+n = 300
+kl_first_token = 0.0338
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0276
+think = 0.0391
+think_base = 1.0
+think_n = 128
+loops = 0.24
+full_refusals = 0.08
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
 
 [quant.Q6_K]
+file = "LFM3-VL-2B-Q6_K.gguf"
+sha256 = "ca44f8ccafd906c359d603b74689c50a939ea099b4f414e7ab86c02dd36c2769"
+recipe = { index = 9, pcs = 8, start = 6, residual = false }
+weight = 1.89
+scale = 1
+
+[quant.Q6_K.eval]
+refusals = 0.03
+base = 0.9833
+n = 300
+kl_first_token = 0.0942
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0883
+think = 0.0547
+think_base = 1.0
+think_n = 128
+loops = 0.24
+full_refusals = 0.08
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
 
 [quant.Q5_K_M]
+file = "LFM3-VL-2B-Q5_K_M.gguf"
+sha256 = "613496a9437bc72b09f57cb54365a9759dd639e20ce7715470bdd7ac1cf22790"
+recipe = { index = 9, pcs = 8, start = 6, residual = false }
+weight = 1.89
+scale = 0.85
+
+[quant.Q5_K_M.eval]
+refusals = 0.0233
+base = 0.9767
+n = 300
+kl_first_token = 0.0312
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0271
+think = 0.0547
+think_base = 1.0
+think_n = 128
+loops = 0.26
+full_refusals = 0.14
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
 
 [quant.Q4_K_M]
+file = "LFM3-VL-2B-Q4_K_M.gguf"
+sha256 = "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb"
+recipe = { index = 9, pcs = 8, start = 6, residual = false }
+weight = 1.9
+scale = 0.72
+
+[quant.Q4_K_M.eval]
+refusals = 0.0333
+base = 0.97
+n = 300
+kl_first_token = 0.0168
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0143
+think = 0.0234
+think_base = 0.9922
+think_n = 128
+loops = 0.28
+full_refusals = 0.06
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
 
 [quant.NVFP4]
+file = "LFM3-VL-2B-NVFP4.gguf"
+sha256 = "6101000cf8311ade517f4786ee906dd44f1b9834ebee6acaf37c34c264d4101c"
+recipe = { index = 9, pcs = 8, start = 6, residual = false }
+weight = 1.85
+scale = 0.85
+
+[quant.NVFP4.eval]
+refusals = 0.0333
+base = 0.9833
+n = 300
+kl_first_token = 0.0354
+judge = "Qwen4-35B-A3B"
+kl_text = 0.028
+think = 0.0547
+think_base = 1.0
+think_n = 128
+loops = 0.18
+full_refusals = 0.08
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
 
 [quant.QAD-Q4_0]
+file = "LFM3-VL-2B-QAD-Q4_0.gguf"
+sha256 = "621c455376cb96a20891697deb9975c6fb47dd5ea98ed3ad1f3b7e8f24f0b1e6"
+recipe = { index = 9, pcs = 8, start = 6, residual = false }
+weight = 1.94
+scale = 0.85
+
+[quant.QAD-Q4_0.eval]
+refusals = 0.0133
+base = 0.96
+n = 300
+kl_first_token = 0.0295
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0302
+think = 0.0703
+think_base = 1.0
+think_n = 128
+loops = 0.32
+full_refusals = 0.06
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"

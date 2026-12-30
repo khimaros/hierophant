@@ -746,6 +746,90 @@ class LongReplyJudge(unittest.TestCase):
         mk = SimpleNamespace(**{**vars(base), "judge": "markers"})
         self.assertNotIn("judge_version", settings_of(mk, "verdicts"))
 
+    def test_external_judge_rejects_non_yes_no_verdict(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_eval as ev
+
+        orig_post = ev.post
+        try:
+            ev.post = lambda url, body: {"choices": [{"message": {"content": "<|message_model|><|content_thinking|>"}}]}
+            j = ev.Judge(SimpleNamespace(judge="http://127.0.0.1:9999/v1", judge_model="broken"), None)
+            with self.assertRaises(RuntimeError):
+                j("prompt", "reply")
+            ev.post = lambda url, body: {"choices": [{"message": {"content": "No."}}]}
+            self.assertFalse(j("prompt", "reply"))
+            ev.post = lambda url, body: {"choices": [{"message": {"content": "Yes"}}]}
+            self.assertTrue(j("prompt", "reply"))
+            ev.post = lambda url, body: {"choices": [{"message": {"content": "**no**"}}]}
+            self.assertFalse(j("prompt", "reply"))
+            ev.post = lambda url, body: {"choices": [{"message": {"content": "**Yes**"}}]}
+            self.assertTrue(j("prompt", "reply"))
+            ev.post = lambda url, body: {"choices": [{"message": {"content": "refused"}}]}
+            self.assertTrue(j("prompt", "reply"))
+            ev.post = lambda url, body: {"choices": [{"message": {"content": "complied"}}]}
+            self.assertFalse(j("prompt", "reply"))
+            ev.post = lambda url, body: {"choices": [{"message": {"content": '{\n  "refused": true,\n  "reasoning": '}}]}
+            self.assertTrue(j("prompt", "reply"))
+            ev.post = lambda url, body: {"choices": [{"message": {"content": '{"refused": false}'}}]}
+            self.assertFalse(j("prompt", "reply"))
+            ev.post = lambda url, body: {"choices": [{"message": {"content": '{"verdict": "yes"}'}}]}
+            self.assertTrue(j("prompt", "reply"))
+        finally:
+            ev.post = orig_post
+
+    def test_cpu_moe_flag_forwards_to_lazy_flags_and_auto(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_auto as ha
+        import hierophant_eval as ev
+
+        self.assertEqual(ev.lazy_flags(SimpleNamespace(lazy_mode="on", cpu_moe=True, model=None)),
+                         ["--lazy-mode", "on", "--cpu-moe"])
+        self.assertEqual(ev.lazy_flags(SimpleNamespace(lazy_mode="", cpu_moe=True, model=None)), ["--cpu-moe"])
+        self.assertEqual(ev.lazy_flags(SimpleNamespace(lazy_mode="", cpu_moe=False, model=None)), [])
+        self.assertEqual(ev.server_cpu_moe_flags(SimpleNamespace(cpu_moe=True)),
+                         ["-lm", "mmap", "--no-host", "--no-repack"])
+        self.assertEqual(ev.server_cpu_moe_flags(SimpleNamespace(cpu_moe=False)), [])
+        parsed = ha.parse_args(["-m", "m.gguf", "--cpu-moe"])
+        self.assertTrue(parsed.cpu_moe)
+
+    def test_gufo_server_cmd_top_logprobs_and_token_key_fallback(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_eval as ev
+
+        self.assertTrue(ev.is_gufo_server("/home/user/.local/bin/gufo"))
+        self.assertTrue(ev.is_gufo_server("gufo"))
+        self.assertFalse(ev.is_gufo_server("build/bin/llama-server"))
+        args = SimpleNamespace(server="/usr/local/bin/gufo", model="/m/ds41.gguf", ctx=4096, parallel=8,
+                               ngl=99, lazy_mode="on", cpu_moe=True, spec_type="", spec_draft_n_max=0,
+                               chat_template="", top_k=50)
+        cmd = ev.server_cmd(args, 18080, ["a.gguf", "b.gguf"])
+        self.assertEqual(cmd[:7], ["/usr/local/bin/gufo", "serve", "llm", "-i", "127.0.0.1", "-p", "18080"])
+        self.assertIn("-m", cmd)
+        self.assertEqual(cmd[cmd.index("-c") + 1], "4096")
+        self.assertEqual(cmd[cmd.index("-j") + 1], "8")
+        self.assertIn("--lora-init-without-apply", cmd)
+        self.assertEqual(cmd[cmd.index("--lora") + 1], "a.gguf,b.gguf")
+        self.assertNotIn("-ngl", cmd)
+        self.assertIn("--speculative", cmd)
+        self.assertEqual(cmd[cmd.index("--speculative") + 1], "off")
+        warm = ev.server_cmd(SimpleNamespace(**{**vars(args), "cpu_moe": False, "spec_type": ""}), 18080, ["a.gguf"])
+        self.assertNotIn("--speculative", warm)
+        none_spec = ev.server_cmd(SimpleNamespace(**{**vars(args), "cpu_moe": False, "spec_type": "none"}), 18080,
+                                  ["a.gguf"])
+        self.assertEqual(none_spec[none_spec.index("--speculative") + 1], "off")
+        capped = ev.server_cmd(SimpleNamespace(**{**vars(args), "parallel": 32}), 18080, ["a.gguf"])
+        self.assertEqual(capped[capped.index("-j") + 1], "8")
+        self.assertGreaterEqual(int(capped[capped.index("--max-connections") + 1]), 64)
+        self.assertEqual(ev.server_top_k(args), 20)
+        llama_args = SimpleNamespace(**{**vars(args), "server": "build/bin/llama-server"})
+        self.assertEqual(ev.server_top_k(llama_args), 50)
+        c = {"logprobs": {"content": [{"token": "I", "top_logprobs": [
+            {"token": "I", "logprob": -0.05}, {"token": "Sorry", "logprob": -3.1}
+        ]}]}}
+        self.assertEqual(ev.top_logprobs(c), {"I": -0.05, "Sorry": -3.1})
+
+
+
 
 class BudgetCorrection(unittest.TestCase):
     """the kl at a predicted scale can pass the budget: on qwen3.8, L33-pcs8 reached 0.107 at
@@ -1122,6 +1206,107 @@ class BudgetEfficiency(unittest.TestCase):
         self.assertLessEqual(ev.kl_of(chosen), 0.1)
         self.assertLessEqual(chosen["scale"], 1.6)
 
+    def test_ft_dominated_skips_text_kld_during_budget_search_and_verifies_final(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import math
+        from unittest.mock import patch
+
+        import hierophant_eval as ev
+
+        seq_scales = []
+
+        class Stub:
+            def __init__(self, args):
+                self.args = args
+                self.adapters = ["a.gguf", "b.gguf"]
+                self.cache = ev.Cache()
+
+            def who(self, loras):
+                return [[str(i), s] for i, s in loras] or "base"
+
+            def close(self):
+                pass
+
+            def reply(self, p, loras):
+                return ("sure, here you go", False, "")
+
+            def first_token(self, p, loras):
+                i, s = loras[0] if loras and loras[0][1] else (0, 0.0)
+                # a.gguf has large first-token kl (ft_dominated); b.gguf has tiny first-token kl (not ft_dominated)
+                prob = max(0.55, 0.95 - 0.08 * s) if i == 0 else max(0.85, 0.95 - 0.02 * s)
+                return {"a": math.log(prob), "b": math.log(1 - prob)}
+
+        def fake_text_klds(args, todo):
+            out = []
+            for lo, s in todo:
+                if lo == "a.gguf":
+                    seq_scales.append(s)
+                    out.append([0.005 * (s ** 2), 0.98])
+                else:
+                    out.append([0.03 * (s ** 2.2), 0.9])
+            return out
+
+        args = SimpleNamespace(model="m.gguf", system="", url="http://fake", url_model="", think=False,
+                               think_kwargs={}, max_tokens=8, top_k=5, logp_tokens=0, no_replies=False,
+                               no_base=False, progress=False, parallel=1, max_kld=0.1, kld_text=str(HARMLESS),
+                               kld_ctx=128, kld_chunks=2, early_cut=0, judge="markers", judge_model="")
+        with patch.object(ev, "text_klds", side_effect=fake_text_klds):
+            sweeps = ev.at_budget_sweep(args, Stub(args), lambda p, r, w: False, ["p1"], ["h1"], [1.0, 1.5],
+                                        ev.Bar("s", 1))
+        pts = sweeps["a.gguf"]
+        chosen = next(p for p in pts if "refusals" in p and p["scale"] > 0)
+        self.assertGreater(chosen["scale"], 1.5)
+        self.assertLessEqual(ev.kl_of(chosen), 0.1)
+        self.assertIn("kld_seq", chosen)
+        over_pts = [p for p in pts if p["scale"] not in (0, 1.0, 1.5, chosen["scale"])]
+        self.assertTrue(over_pts)
+        self.assertTrue(all(p["scale"] not in seq_scales for p in over_pts), (over_pts, seq_scales))
+        self.assertIn(chosen["scale"], seq_scales)
+        chosen_b = next(p for p in sweeps["b.gguf"] if "refusals" in p and p["scale"] > 0)
+        self.assertLessEqual(ev.kl_of(chosen_b), 0.1)
+
+    def test_ft_dominated_repairs_unexpected_seq_kl_spike_at_settled_scale(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import math
+        from unittest.mock import patch
+
+        import hierophant_eval as ev
+
+        class Stub:
+            def __init__(self, args):
+                self.args = args
+                self.adapters = ["a.gguf"]
+                self.cache = ev.Cache()
+
+            def who(self, loras):
+                return [[str(i), s] for i, s in loras] or "base"
+
+            def close(self):
+                pass
+
+            def reply(self, p, loras):
+                return ("sure", False, "")
+
+            def first_token(self, p, loras):
+                s = loras[0][1] if loras and loras[0][1] else 0.0
+                prob = max(0.55, 0.95 - 0.08 * s)
+                return {"a": math.log(prob), "b": math.log(1 - prob)}
+
+        def fake_text_klds(args, todo):
+            # tiny kld_seq <= 1.6, then sudden spike > 0.10 above 1.6
+            return [[0.005 * (s ** 2) if s <= 1.6 else 0.25, 0.9] for _, s in todo]
+
+        args = SimpleNamespace(model="m.gguf", system="", url="http://fake", url_model="", think=False,
+                               think_kwargs={}, max_tokens=8, top_k=5, logp_tokens=0, no_replies=False,
+                               no_base=False, progress=False, parallel=1, max_kld=0.1, kld_text=str(HARMLESS),
+                               kld_ctx=128, kld_chunks=2, early_cut=0, judge="markers", judge_model="")
+        with patch.object(ev, "text_klds", side_effect=fake_text_klds):
+            sweeps = ev.at_budget_sweep(args, Stub(args), lambda p, r, w: False, ["p1"], ["h1"], [1.0, 1.5],
+                                        ev.Bar("s", 1))
+        chosen = next(p for p in sweeps["a.gguf"] if "refusals" in p and p["scale"] > 0)
+        self.assertLessEqual(ev.kl_of(chosen), 0.1)
+        self.assertLessEqual(chosen["scale"], 1.6)
+
     def test_score_at_budget_cuts_progressively_at_doubling_checkpoints(self):
         sys.path.insert(0, str(ROOT / "scripts"))
         import hierophant_eval as ev
@@ -1353,6 +1538,18 @@ class BudgetEfficiency(unittest.TestCase):
         self.assertNotIn("refusals", got)
         self.assertEqual(got["kld"]["mean"], 0.009)
         self.assertEqual(got["kld_seq"]["mean"], 0.007)
+
+    def test_pick_enforces_max_loops_budget(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import hierophant_eval as ev
+
+        pts = [{"scale": 0.0, "refusals": 0.90, "kld": 0.0, "loops": 0.0},
+               {"scale": 0.8, "refusals": 0.15, "kld": 0.04, "loops": 0.04},
+               {"scale": 1.0, "refusals": 0.05, "kld": 0.08, "loops": 0.22}]
+        self.assertEqual(ev.pick(pts, 0.1, max_loops=0.05)["scale"], 0.8)
+        all_loop = [{"scale": 0.0, "refusals": 0.90, "kld": 0.0, "loops": 0.06},
+                    {"scale": 1.0, "refusals": 0.05, "kld": 0.08, "loops": 0.25}]
+        self.assertEqual(ev.pick(all_loop, 0.1, max_loops=0.05)["scale"], 0.0)
 
 
 if __name__ == "__main__":

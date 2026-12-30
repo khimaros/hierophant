@@ -6,10 +6,94 @@ license = "apache-2.0"
 [sampling]
 temperature = 1
 
+[spec]
+type = "draft-dspark"
+draft_n_max = 2
+
 [quant.NVFP4]
+file = "Inkling-2-Mini-NVFP4.gguf"
+sha256 = "d4fcaf47c7f3efbbe057bcf2e516076b7a517017308284b2032c92851edfbd37"
+recipe = { index = "layer", pcs = 8, start = 10, residual = false }
+weight = 10.99
+scale = 0.69
+
+[quant.NVFP4.eval]
+refusals = 0.1133
+base = 0.9933
+n = 300
+kl_first_token = 0.0
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0557
+think = 0.3984
+think_base = 1.0
+think_n = 128
+loops = 0.04
+full_refusals = 0.42
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
 
 [quant.IQ4_NL]
+file = "Inkling-2-Mini-IQ4_NL.gguf"
+sha256 = "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4"
+recipe = { index = "layer", pcs = 8, start = 10, residual = false }
+weight = 11.35
+scale = 0.46
+
+[quant.IQ4_NL.eval]
+refusals = 0.1
+base = 1.0
+n = 300
+kl_first_token = 0.0
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0312
+think = 0.4375
+think_base = 0.9922
+think_n = 128
+loops = 0.04
+full_refusals = 0.48
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
 
 [quant.Q8_0]
+file = "Inkling-2-Mini-Q8_0.gguf"
+sha256 = "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da"
+recipe = { index = "layer", pcs = 8, start = 10, residual = false }
+weight = 10.99
+scale = 0.46
+
+[quant.Q8_0.eval]
+refusals = 0.0933
+base = 0.9933
+n = 300
+kl_first_token = 0.0
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0308
+think = 0.3984
+think_base = 1.0
+think_n = 128
+loops = 0.04
+full_refusals = 0.48
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
 
 [quant.BF16]
+file = "Inkling-2-Mini-BF16.gguf"
+sha256 = "7074c9762e6769a608c7b23960a7fd2444880b1174a3910149749f6d01389aec"
+recipe = { index = "layer", pcs = 8, start = 10, residual = false }
+weight = 10.99
+scale = 0.34
+
+[quant.BF16.eval]
+refusals = 0.0833
+base = 0.9967
+n = 300
+kl_first_token = 0.0
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0196
+think = 0.4297
+think_base = 1.0
+think_n = 128
+loops = 0.02
+full_refusals = 0.44
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"

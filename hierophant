@@ -12,6 +12,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from hierophant_config import (
     ConfigError,
+    aimbot_runtime_flags,
     config_of_repo,
     hierophant_version,
     init,
@@ -122,8 +123,10 @@ def model_args(args, name):
     if args and not is_flag(args[0]):
         base, config = resolve(args[0], quant, load_configs())
         args = args[1:]
-    tag = base[1].partition(":")[2] if base[:1] == ["--hf-repo"] else ""
-    return [*machine_flags(load_machine()), *(search_flags(config) if COMMANDS[name][0] == AUTO else []),
+    repo, _, tag = base[1].partition(":") if base[:1] == ["--hf-repo"] else ("", "", "")
+    machine = load_machine()
+    hints = aimbot_runtime_flags(repo, tag, config, machine, args, name) if name in ("build", "eval", "verify") else []
+    return [*machine_flags(machine), *hints, *(search_flags(config) if COMMANDS[name][0] == AUTO else []),
             *(sampling_flags(config) if COMMANDS[name][0] == AUTO else []),
             *(spec_flags(config) if COMMANDS[name][0] in (AUTO, EVAL) else []),
             *follow_flags(name, config, tag, args), *base, *(x for x in args if x != "--search")]

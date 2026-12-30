@@ -25,13 +25,15 @@
 
 // llama.cpp's short names for the model options every command takes
 static const std::map<std::string, std::string> ARG_ALIASES = {
-    { "-hf",  "--hf-repo"   },
-    { "-hfr", "--hf-repo"   },
-    { "-hff", "--hf-file"   },
-    { "-hft", "--hf-token"  },
-    { "-lzm", "--lazy-mode" },
+    { "-hf",   "--hf-repo"   },
+    { "-hfr",  "--hf-repo"   },
+    { "-hff",  "--hf-file"   },
+    { "-hft",  "--hf-token"  },
+    { "-lzm",  "--lazy-mode" },
+    { "-cmoe", "--cpu-moe"   },
 };
 static const char * ARG_OFFLINE  = "--offline";
+static const char * ARG_CPU_MOE  = "--cpu-moe";
 static const char * ARG_PROGRESS = "--progress"; // every command takes it, as the scripts pass it to any
 
 // the bar scripts/progress.py draws, in the same format, so a parent script can tell
@@ -54,7 +56,7 @@ struct args {
             if (auto alias = ARG_ALIASES.find(k); alias != ARG_ALIASES.end()) {
                 k = alias->second;
             }
-            bool is_flag = k == ARG_OFFLINE || k == ARG_PROGRESS;
+            bool is_flag = k == ARG_OFFLINE || k == ARG_CPU_MOE || k == ARG_PROGRESS;
             for (const auto & f : flags) {
                 is_flag |= f == k;
             }

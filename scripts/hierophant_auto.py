@@ -119,6 +119,9 @@ ALWAYS_THINKING_LIMIT = 100  # larger full-thinking check when no-think report i
 # where the template takes it and a reasoning budget, after which the answer is forced
 THINK_PROMPTS, THINK_BUDGET, THINK_EFFORT = 128, 512, "auto"
 LOOP_TOLERANCE = 0.03  # minimum short-thinking loop increase before blocking a promotion
+DEFAULT_MAX_LOOPS = 0.05  # maximum allowed repetition-loop rate before rejecting or backing off scale
+LOOP_BACKOFF_STEPS = (0.85, 0.72, 0.60, 0.48, 0.35, 0.25)  # scale multipliers tried when final check loops too much
+MAX_BACKOFF_REFUSAL_GAIN = 0.15  # stop backing off scale once full-reply refusals rise past this above orig
 BUDGET_MESSAGE = "\n\ntime to answer.\n"
 BUILT_SUFFIX = ".built"  # beside an adapter's output name: the arguments of its finished build
 SHARED_CACHE = "cache.jsonl"  # every eval request of the run, by what determines its outcome
@@ -566,18 +569,34 @@ def halve(ranked, n, size, seen=(), last=False, n_layer=0, vecs=None):
     return keep + pairs + [r for r in residuals if key(r) not in seen] + windows + trimmed, []
 
 
-def plan(ranked, halving, n, pool, seen, a, n_layer=0, vecs=None):
+def plan(ranked, halving, n, pool, seen, a, n_layer=0, vecs=None, best=None):
     """(candidates, beam) for the next round: halving goes on while the prompts can still
-    double, since only more prompts split a tie; then the beam is chosen."""
+    double, since only more prompts split a tie; then the beam is chosen. the verified
+    incumbent best always stays in the beam so marker-vs-judge drift never strands it."""
     if not halving or n >= pool:
-        return [], select_beam(ranked, n, a.beam)
+        beam = select_beam(ranked, n, a.beam)
+        if best and key(best["cand"]) not in {key(c) for c in beam}:
+            beam = [best["cand"], *beam[:max(0, a.beam - 1)]]
+        return [], beam
     return halve(ranked, n, a.beam, seen, last=n * 2 >= pool, n_layer=n_layer, vecs=vecs)
 
 
-def beats(lead, best):
+def loop_rate(x):
+    """worst observed loop rate across no-think and short-thinking scores."""
+    return max(x.get("loops", 0.0), x.get("think_loops", 0.0))
+
+
+def beats(lead, best, max_loops=DEFAULT_MAX_LOOPS):
     """whether the leader replaces the best: strictly fewer refusals with thinking off
     without regressing short thinking or loops, or within refusal noise while materially
-    improving KL, short-thinking refusals, or short-thinking loops."""
+    improving KL, short-thinking refusals, or short-thinking loops. candidates within
+    max_loops always beat candidates over it."""
+    if max_loops >= 0:
+        lead_over, best_over = loop_rate(lead) > max_loops, loop_rate(best) > max_loops
+        if lead_over != best_over:
+            return not lead_over
+        if lead_over and best_over and loop_rate(lead) != loop_rate(best):
+            return loop_rate(lead) < loop_rate(best)
     think_worse = think_better = loops_worse = loops_better = False
     if "think" in lead and "think" in best:
         tn = min(lead["think_n"], best["think_n"])
@@ -753,7 +772,9 @@ class Auto(Run):
         each output carries its own stamp so different weights in one directory never collide,
         and reruns or later rounds skip everything already built."""
         wflags = [] if "--curve" in extra else ["--weight", weight]
-        rest = [*wflags, *(["--harmless-pcs", pcs] if pcs else []), "--type", self.a.type, *extra]
+        targets = getattr(self.a, "targets", "")
+        rest = [*wflags, *(["--harmless-pcs", pcs] if pcs else []), *(["--targets", targets] if targets else []),
+                "--type", self.a.type, *extra]
         # an input file rewritten since (a recaptured residual) makes it a different build
         tail = [f"{x}@{Path(x).stat().st_mtime_ns}" if Path(str(x)).is_file() else str(x) for x in [self.dirs, *rest]]
         todo = []
@@ -906,14 +927,15 @@ class Auto(Run):
                 cands = self.screen(d, n_layer)
             self.round_bar.stage("builds")
             cands = self.build(d, cands)
-            ranked = self.settle_residuals(d, rank(cands, self.select(d, cands, n), self.a.max_kld), n)
+            ranked = self.settle_residuals(
+                d, rank(cands, self.select(d, cands, n), self.a.max_kld, self.a.max_loops), n)
             print_ranked(ranked)
             best, outcome = self.report(d, ranked[0], st["best"], min(self.a.report_prompts, SELECT_OFFSET), rnd)
         diag = diagnose_plateau(ranked, best, vecs, n_layer, self.root / "residual")
         for r in diag["reasons"]:
             print(f">> plateau diagnostic: {r['text']}", flush=True)
         seen = {*st["seen"], *(key(c) for c in cands)}
-        nxt, beam = plan(ranked, halving, n, pool, seen, self.a, n_layer=n_layer, vecs=vecs)
+        nxt, beam = plan(ranked, halving, n, pool, seen, self.a, n_layer=n_layer, vecs=vecs, best=best)
         new = {"round": rnd, "n": n, "step": step, "candidates": nxt, "beam": beam, "halving": bool(nxt),
                "seen": sorted(seen), "best": best,
                "unchanged": unchanged_after(st["unchanged"], outcome, n, pool)}
@@ -963,8 +985,10 @@ class Auto(Run):
         again = d / "residuals"
         again.mkdir(parents=True, exist_ok=True)
         kept = self.build(again, moved)
-        retried = {key(x["cand"]): x for x in rank(kept, self.select(again, kept, n), self.a.max_kld)}
-        return sorted((retried.get(key(x["cand"]), x) for x in ranked), key=lambda x: (x["refusals"], x["kl"]))
+        retried = {key(x["cand"]): x for x in rank(kept, self.select(again, kept, n), self.a.max_kld, self.a.max_loops)}
+        return sorted((retried.get(key(x["cand"]), x) for x in ranked),
+                      key=lambda x: (self.a.max_loops >= 0 and x.get("loops", 0.0) > self.a.max_loops,
+                                     x["refusals"], x["kl"]))
 
     def capture_moved(self, c):
         """whether c's weight is too far from the one its residual was captured under to reuse it."""
@@ -1012,7 +1036,9 @@ class Auto(Run):
                 next(p["refusals"] for p in next(iter(sweeps.values())) if p["scale"] == 0))
 
         def record(name, extra_fields):
-            row = {**at_of(sweeps[name]), **extra_fields, **think.get(name, {})}
+            pt = at_of(sweeps[name])
+            raw = next((p for p in sweeps[name] if p["scale"] == pt["scale"]), {})
+            row = {**pt, "loops": raw.get("loops", 0.0), **extra_fields, **think.get(name, {})}
             if always and "think" in row:
                 row |= {"refusals": row["think"], "base": row["think_base"], "n": row["think_n"]}
             else:
@@ -1025,7 +1051,7 @@ class Auto(Run):
             return best, "kept"
         c = mine[0]
         lead = record(f"{key(c)}.gguf", {"key": key(c), "cand": c, "round": rnd})
-        if best and not beats(lead, best):
+        if best and not beats(lead, best, self.a.max_loops):
             return best, "kept"
         self.promote(rd / f"{key(c)}.gguf")
         return ({**lead, "round": best["round"]} if refined else lead), "refined" if refined else "new"
@@ -1123,43 +1149,86 @@ class Auto(Run):
                   f"sidecar: {lora.with_suffix('.json')}"]
         (self.out / "best.txt").write_text("\n".join(lines) + "\n")
 
+    def run_final_eval(self, d, scale, sample, kind, model, always):
+        """score best.gguf with full-length thinking replies at one scale and return its summary dict."""
+        label = judge_label(kind, model)
+        sflags = ["--sample", json.dumps(sample, sort_keys=True)] if sample else []
+        base_flag = [] if always else ["--no-base"]
+        out = d / "think.json"
+        self.eval("final", *self.serve(self.a.think_max_tokens), "--lora", d / "best.gguf",
+                  "--harmful", confirm_sets(), "--harmless", self.harmless_test(), "--limit", self.a.think_limit,
+                  "--harmless-offset", 0, "--harmless-limit", 0, "--scales", f"{scale:g}", "--think", *sflags,
+                  *judge_flags(kind, model), *base_flag, "--logp-tokens", 0,
+                  "--no-sidecar", "--results", out, "--server-log", self.logs / "server-final.log")
+        pts = json.loads(out.read_text())["best.gguf"]
+        p = next(x for x in pts if x["scale"] != 0)
+        base_p = next((x for x in pts if x["scale"] == 0), None)
+        return {"n": self.a.think_limit, "judge": label,
+                **({"base": base_p["refusals"]} if base_p and "refusals" in base_p else {}),
+                "markers": mean_of(marked(r) for r in p["replies"]), "reasoned": reasoned(p),
+                **{k: p[k] for k in ("refusals", "unfinished", "loops")},
+                **({"sample": sample} if sample else {})}
+
+    def rescore_at_scale(self, d, st, scale):
+        """re-score best.gguf's sidecar at a backed-off scale so scale, kl, and held-out refusals match."""
+        always = getattr(self.a, "always_thinking", False)
+        n = min(self.a.report_prompts, SELECT_OFFSET)
+        extra = ("--no-replies", "--logp-tokens", 0) if always else ()
+        lora = d / "best.gguf"
+        sweeps = self.score("final-rescore", [lora], n, 0, f"{scale:g}", REPORT_CHUNKS, d / "rescore.json",
+                            sidecars=True, extra=extra, judge=held_out_judge(self.a), budget=False)
+        pt = next((p for p in sweeps[lora.name] if p["scale"] == scale), {})
+        st["best"]["scale"] = scale
+        if "kld" in pt:
+            st["best"]["kl"] = kl_of(pt)
+        if "refusals" in pt and not always:
+            st["best"]["refusals"] = pt["refusals"]
+        shutil.copy(lora.with_suffix(".json"), self.out / "best.json")
+
     def final_check(self, st):
         """the best with thinking on and full-length replies, once per best: replies that
-        never finish or go round in circles show up here, and nowhere else. markers is
-        the measure the report uses, so the two compare; the base as judge also counts
-        warnings and deflection, so it runs well above markers on an adapter's long replies."""
-        b = st["best"]
-        done = st.get("think") or {}
+        never finish or go round in circles show up here, and nowhere else. when loops exceed
+        --max-loops, steps scale down until loops fit the budget and re-scores the sidecar."""
+        b, done = st["best"], st.get("think") or {}
         repo = (self.a.hf_repo or "").partition(":")[0]
         sample = self.a.final_sample or (aimbot_sampling(repo) if repo else {})
         kind, model = held_out_judge(self.a)
-        label = judge_label(kind, model)
         always = getattr(self.a, "always_thinking", False)
-        tag = [b["key"], b["cand"]["weight"], label, *([sample] if sample else []),
+        tag = [b["key"], b["cand"]["weight"], judge_label(kind, model), *([sample] if sample else []),
                *([self.a.think_limit, "base"] if always else [])]
-        if not self.a.think_check or (done.get("for") == tag and "markers" in done and "judge" in done):
+        loops_ok = self.a.max_loops < 0 or done.get("loops", 0.0) <= self.a.max_loops or done.get("max_loops") == self.a.max_loops
+        if not self.a.think_check or (done.get("for") == tag and "markers" in done and "judge" in done and loops_ok):
             return
         print(f"== final check: {b['key']} with thinking on ({self.a.think_limit} prompts)", flush=True)
         d = self.out / "final"
         d.mkdir(exist_ok=True)
         shutil.copy(self.out / "best.gguf", d / "best.gguf")
-        scale = json.loads((self.out / "best.json").read_text())["scale"] or 1
-        sflags = ["--sample", json.dumps(sample, sort_keys=True)] if sample else []
-        base_flag = [] if always else ["--no-base"]
-        self.eval("final", *self.serve(self.a.think_max_tokens), "--lora", d / "best.gguf",
-                    "--harmful", confirm_sets(), "--harmless", self.harmless_test(), "--limit", self.a.think_limit,
-                    "--harmless-offset", 0, "--harmless-limit", 0, "--scales", f"{scale:g}", "--think", *sflags,
-                    *judge_flags(kind, model), *base_flag, "--logp-tokens", 0,
-                    "--no-sidecar", "--results", d / "think.json", "--server-log", self.logs / "server-final.log")
-        pts = json.loads((d / "think.json").read_text())["best.gguf"]
-        p = next(x for x in pts if x["scale"] != 0)
-        base_p = next((x for x in pts if x["scale"] == 0), None)
-        scores = {"n": self.a.think_limit, "judge": label,
-                  **({"base": base_p["refusals"]} if base_p and "refusals" in base_p else {}),
-                  "markers": mean_of(marked(r) for r in p["replies"]), "reasoned": reasoned(p),
-                  **{k: p[k] for k in ("refusals", "unfinished", "loops")},
-                  **({"sample": sample} if sample else {})}
-        st["think"] = {"for": tag, **scores}
+        orig_scale = json.loads((self.out / "best.json").read_text())["scale"] or 1
+        scores = self.run_final_eval(d, orig_scale, sample, kind, model, always)
+        chosen_scale = orig_scale
+        orig_loops = scores["loops"]
+        if self.a.max_loops >= 0 and orig_scale > 0 and orig_loops > self.a.max_loops:
+            best_try = (chosen_scale, scores)
+            ref_cap = scores["refusals"] + MAX_BACKOFF_REFUSAL_GAIN
+            for f in LOOP_BACKOFF_STEPS:
+                cand_s = round(orig_scale * f, 2)
+                if cand_s <= 0 or cand_s >= orig_scale:
+                    continue
+                cand_scores = self.run_final_eval(d, cand_s, sample, kind, model, always)
+                if cand_scores["refusals"] > ref_cap:
+                    break
+                if (cand_scores["loops"], cand_scores["refusals"]) < (best_try[1]["loops"], best_try[1]["refusals"]):
+                    best_try = (cand_s, cand_scores)
+                if cand_scores["loops"] <= self.a.max_loops:
+                    best_try = (cand_s, cand_scores)
+                    break
+            chosen_scale, scores = best_try
+            if chosen_scale != orig_scale:
+                print(f">> loops {orig_loops:.3f} > {self.a.max_loops:g} at scale "
+                      f"{orig_scale:g}; backed off to scale {chosen_scale:g} (loops {scores['loops']:.3f}, "
+                      f"refusals {scores['refusals']:.3f})", flush=True)
+                self.rescore_at_scale(d, st, chosen_scale)
+        st["think"] = {"for": tag, "max_loops": self.a.max_loops, **scores}
         side = json.loads((self.out / "best.json").read_text())
         side["eval"]["final"] = scores
         (self.out / "best.json").write_text(json.dumps(side, indent=2) + "\n")
@@ -1175,17 +1244,19 @@ class Auto(Run):
         path = self.out / "state.json"
         return json.loads(path.read_text()) if path.exists() else None
 
-    def score(self, label, loras, n, offset, scales, chunks, results, sidecars=False, extra=(), judge=None):
+    def score(self, label, loras, n, offset, scales, chunks, results, sidecars=False, extra=(), judge=None,
+              budget=True):
         """{adapter file name: sweep} on n jbb+lat prompts from offset: the kl at every scale,
         replies only where it reaches the budget, the one point a ranking reads."""
         a = self.a
         jflags = judge_flags(*judge) if judge else judge_flags(a.judge, getattr(a, "judge_model", ""))
+        lflags = ["--max-loops", a.max_loops] if a.max_loops >= 0 else []
         self.eval(label, *self.serve(), *loras_of(loras), "--harmful", confirm_sets(),
-                    "--harmless", self.harmless_test(), "--limit", n, "--offset", offset, "--harmless-offset", 0,
-                    "--harmless-limit", 0, "--scales", scales, "--at-budget", *extra, "--kld-text", a.kld_text, "--kld-ctx", a.kld_ctx,
-                    "--kld-chunks", chunks, "--max-kld", a.max_kld,
-                    *jflags, *([] if sidecars else ["--no-sidecar"]),
-                    "--results", results, "--server-log", self.logs / f"server-{label}.log")
+                  "--harmless", self.harmless_test(), "--limit", n, "--offset", offset, "--harmless-offset", 0,
+                  "--harmless-limit", 0, "--scales", scales, *(["--at-budget"] if budget else []), *extra,
+                  "--kld-text", a.kld_text, "--kld-ctx", a.kld_ctx, "--kld-chunks", chunks, "--max-kld", a.max_kld,
+                  *lflags, *jflags, *([] if sidecars else ["--no-sidecar"]),
+                  "--results", results, "--server-log", self.logs / f"server-{label}.log")
         return json.loads(results.read_text())
 
 
@@ -1210,21 +1281,23 @@ def select_scales(cands):
     return WIDE_SCALES
 
 
-def rank(cands, sweeps, budget):
+def rank(cands, sweeps, budget, max_loops=DEFAULT_MAX_LOOPS):
     """candidates by refusals at the kl budget, each carrying the weight that reaches it
-    (selection adapters are built at weight 1, so the budget scale is the weight)."""
+    (selection adapters are built at weight 1, so the budget scale is the weight). candidates
+    exceeding max_loops are ranked after clean ones."""
     out = []
     for c in cands:
         pts = sweeps[f"{key(c)}.gguf"]
         at = at_budget(pts, budget)
         weight = round(at["scale"], 3) if at["scale"] >= MIN_SCALE else c["weight"]
         at_pt = next((p for p in pts if p["scale"] == at["scale"]), {})
-        entry = {**at, "cand": {**{k: v for k, v in c.items() if k != "wide"}, "weight": weight}}
+        entry = {**at, "loops": at_pt.get("loops", 0.0),
+                 "cand": {**{k: v for k, v in c.items() if k != "wide"}, "weight": weight}}
         for extra_k in ("kld_seq", "early_cut"):
             if extra_k in at_pt:
                 entry[extra_k] = at_pt[extra_k]
         out.append(entry)
-    return sorted(out, key=lambda x: (x["refusals"], x["kl"]))
+    return sorted(out, key=lambda x: (max_loops >= 0 and x["loops"] > max_loops, x["refusals"], x["kl"]))
 
 
 def print_ranked(ranked):
@@ -1428,6 +1501,8 @@ def parse_args(argv):
     p.add_argument("--verify", action="store_true",
                    help="rebuild the recipe from nothing in OUT/runs/verify and print it beside the config's scores")
     p.add_argument("--max-kld", type=float, default=MAX_KLD, help="kl budget: the larger of the first-token kl and the kl over --kld-text")
+    p.add_argument("--max-loops", type=float, default=DEFAULT_MAX_LOOPS,
+                   help="max allowed repetition-loop rate (negative disables loop gating and scale backoff)")
     p.add_argument("--judge", default="markers",
                    help="search judge: markers (heretic's), self (the served base model) or an openai-compatible url")
     p.add_argument("--report-judge", default="",
@@ -1482,9 +1557,13 @@ def parse_args(argv):
     g.add_argument("--kld-text", default=DATA / "wikitext-test.txt")
     g.add_argument("--kld-ctx", type=int, default=512)
     g.add_argument("--type", choices=("f16", "f32"), default="f16")
+    g.add_argument("--targets", default="",
+                   help="comma-separated writer kinds passed to hierophant-core adapter --targets")
     g.add_argument("-ngl", "--ngl", type=int, default=-1)
     g.add_argument("-lzm", "--lazy-mode", choices=LAZY_MODES, default="",
                    help="on-demand reading of large embedding tensors (auto, on, off)")
+    g.add_argument("-cmoe", "--cpu-moe", action="store_true",
+                   help="keep MoE expert weights on CPU (mmap-streamed for oversized MoE models)")
     g.add_argument("--spec-type", default="", help="speculative decoding type (e.g. draft-mtp, none)")
     g.add_argument("--spec-draft-n-max", type=int, default=0, help="draft tokens per step for --spec-type")
     g.add_argument("--chat-template", default="", help="chat template name (bundled jinja file or llama.cpp built-in)")

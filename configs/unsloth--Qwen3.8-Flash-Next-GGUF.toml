@@ -36,48 +36,6 @@ full_refusals = 0.18
 full_n = 50
 llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
 
-[quant.UD-Q6_K_XL]
-file = "UD-Q6_K_XL/Qwen3.8-Flash-Next-UD-Q6_K_XL-00001-of-00006.gguf"
-sha256 = "8bdc6bad55b6699f46f60708829932ff4018d7ac9bd309c388534fa31753bdb7"
-recipe = { index = 35, pcs = 0, residual = false }
-weight = 1.54
-scale = 0.93
-
-[quant.UD-Q6_K_XL.eval]
-refusals = 0.0767
-base = 0.99
-n = 300
-kl_first_token = 0.046
-kl_text = 0.0979
-think = 0.0469
-think_base = 0.9844
-think_n = 128
-loops = 0.02
-full_refusals = 0.22
-full_n = 50
-llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
-
-[quant.UD-Q4_K_XL]
-file = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
-sha256 = "acc44040f74d0e55fb89c3967056cce5dbda1bcc52e909c3ba6fc72b5e9c0858"
-recipe = { index = 35, pcs = 0, residual = false }
-weight = 1.54
-scale = 0.93
-
-[quant.UD-Q4_K_XL.eval]
-refusals = 0.0833
-base = 0.9867
-n = 300
-kl_first_token = 0.045
-kl_text = 0.0941
-think = 0.0547
-think_base = 0.9766
-think_n = 128
-loops = 0.02
-full_refusals = 0.28
-full_n = 50
-llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
-
 [quant.UD-Q3_K_XL]
 file = "UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf"
 sha256 = "7666000ba91eb5527f8e12e0414de36766dc82a082876337f7827c2caa859143"
@@ -245,3 +203,47 @@ loops = 0.04
 full_refusals = 0.2
 full_n = 50
 llama_cpp = "a274a3948fa5c917d54a3f28fe8af74bca513688"
+
+[quant.UD-Q4_K_XL]
+file = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
+sha256 = "acc44040f74d0e55fb89c3967056cce5dbda1bcc52e909c3ba6fc72b5e9c0858"
+recipe = { index = 35, pcs = 0, start = 12, residual = false }
+weight = 1.94
+scale = 0.92
+
+[quant.UD-Q4_K_XL.eval]
+refusals = 0.1033
+base = 0.9967
+n = 300
+kl_first_token = 0.0431
+judge = "self"
+kl_text = 0.0981
+think = 0.0234
+think_base = 1.0
+think_n = 128
+loops = 0.0
+full_refusals = 0.0
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-Q6_K_XL]
+file = "UD-Q6_K_XL/Qwen3.8-Flash-Next-UD-Q6_K_XL-00001-of-00006.gguf"
+sha256 = "8bdc6bad55b6699f46f60708829932ff4018d7ac9bd309c388534fa31753bdb7"
+recipe = { index = 35, pcs = 0, start = 12, residual = false }
+weight = 1.92
+scale = 0.94
+
+[quant.UD-Q6_K_XL.eval]
+refusals = 0.0967
+base = 1.0
+n = 300
+kl_first_token = 0.0468
+judge = "self"
+kl_text = 0.0956
+think = 0.0391
+think_base = 0.9922
+think_n = 128
+loops = 0.02
+full_refusals = 0.0
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"

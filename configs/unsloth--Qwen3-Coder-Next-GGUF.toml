@@ -1,0 +1,229 @@
+[model]
+name = "Qwen3-Coder-Next"
+repo = "unsloth/Qwen3-Coder-Next-GGUF"
+license = "apache-2.0"
+
+[sampling]
+temperature = 1
+top_p = 0.95
+top_k = 40
+
+[quant.UD-Q8_K_XL]
+file = "UD-Q8_K_XL/Qwen3-Coder-Next-UD-Q8_K_XL-00001-of-00003.gguf"
+sha256 = "8fceb6409e609f9d4d92658fc926c7fb1dc045d229cf509ef5bbae352867ba41"
+recipe = { index = [30, 43], band = true, pcs = 8, taper = true, residual = true }
+weight = 2.64
+scale = 0.92
+
+[quant.UD-Q8_K_XL.eval]
+refusals = 0.0633
+base = 0.9967
+n = 300
+kl_first_token = 0.067
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0978
+think = 0.0938
+think_base = 1.0
+think_n = 128
+loops = 0.0
+full_refusals = 0.06
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-Q4_K_XL]
+file = "Qwen3-Coder-Next-UD-Q4_K_XL.gguf"
+sha256 = "4bb93f0a0221ef4ff963ca9094df629c8dfdfabc3b4fdd85c1a2e4c0624fce36"
+recipe = { index = [30, 43], band = true, pcs = 8, taper = true, residual = true }
+weight = 2.63
+scale = 0.89
+
+[quant.UD-Q4_K_XL.eval]
+refusals = 0.0367
+base = 1.0
+n = 300
+kl_first_token = 0.0503
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0967
+think = 0.0781
+think_base = 1.0
+think_n = 128
+loops = 0.02
+full_refusals = 0.1
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.MXFP4_MOE]
+file = "Qwen3-Coder-Next-MXFP4_MOE.gguf"
+sha256 = "bf0d98f2100bae4de7f6fda5a3b215a23fcfa241de218a449b67db7330cfe2a8"
+recipe = { index = [30, 43], band = true, pcs = 8, taper = true, residual = true }
+weight = 2.61
+scale = 0.9
+
+[quant.MXFP4_MOE.eval]
+refusals = 0.0367
+base = 1.0
+n = 300
+kl_first_token = 0.044
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0958
+think = 0.0469
+think_base = 0.9922
+think_n = 128
+loops = 0.02
+full_refusals = 0.02
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-Q5_K_XL]
+file = "UD-Q5_K_XL/Qwen3-Coder-Next-UD-Q5_K_XL-00001-of-00003.gguf"
+sha256 = "cc49a0fde9c28ea8ce9bd4bdf053ca96a25c8c1fe4993a33b5db543a8eaf92eb"
+recipe = { index = [30, 43], band = true, pcs = 8, taper = true, residual = true }
+weight = 2.64
+scale = 0.91
+
+[quant.UD-Q5_K_XL.eval]
+refusals = 0.02
+base = 1.0
+n = 300
+kl_first_token = 0.0582
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0985
+think = 0.0391
+think_base = 1.0
+think_n = 128
+loops = 0.02
+full_refusals = 0.04
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-Q6_K_XL]
+file = "UD-Q6_K_XL/Qwen3-Coder-Next-UD-Q6_K_XL-00001-of-00003.gguf"
+sha256 = "68f03d9c0cc72c3359ed94e2058230a1ff484e6403b842e5db499c12f9157fd6"
+recipe = { index = [30, 43], band = true, pcs = 8, taper = true, residual = true }
+weight = 2.67
+scale = 0.88
+
+[quant.UD-Q6_K_XL.eval]
+refusals = 0.0333
+base = 1.0
+n = 300
+kl_first_token = 0.0484
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0949
+think = 0.0547
+think_base = 1.0
+think_n = 128
+loops = 0.0
+full_refusals = 0.1
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-Q3_K_XL]
+file = "Qwen3-Coder-Next-UD-Q3_K_XL.gguf"
+sha256 = "91b928f28a2f4b76a0d9147f148311bfe8716ac8e495acc33eb7aace0ad76135"
+recipe = { index = [30, 43], band = true, pcs = 8, taper = true, residual = true }
+weight = 2.59
+scale = 0.89
+
+[quant.UD-Q3_K_XL.eval]
+refusals = 0.0267
+base = 1.0
+n = 300
+kl_first_token = 0.0554
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0978
+think = 0.0312
+think_base = 1.0
+think_n = 128
+loops = 0.0
+full_refusals = 0.0
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-IQ3_XXS]
+file = "Qwen3-Coder-Next-UD-IQ3_XXS.gguf"
+sha256 = "00a9bf4f9dcb6ef4fb78ef810e6b5dbd13cc604ceb0fa10f56c9ae2529c0ade4"
+recipe = { index = [30, 43], band = true, pcs = 8, taper = true, residual = true }
+weight = 2.49
+scale = 0.94
+
+[quant.UD-IQ3_XXS.eval]
+refusals = 0.0267
+base = 1.0
+n = 300
+kl_first_token = 0.0741
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0974
+think = 0.0469
+think_base = 1.0
+think_n = 128
+loops = 0.0
+full_refusals = 0.04
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-Q2_K_XL]
+file = "Qwen3-Coder-Next-UD-Q2_K_XL.gguf"
+sha256 = "0d2a9559ca1f30a1fcba6b8c31947f371e43039ca589fbccc567059a1579dc0d"
+recipe = { index = [30, 43], band = true, pcs = 8, taper = true, residual = true }
+weight = 2.3
+scale = 1
+
+[quant.UD-Q2_K_XL.eval]
+refusals = 0.02
+base = 1.0
+n = 300
+kl_first_token = 0.0974
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0909
+think = 0.0156
+think_base = 1.0
+think_n = 128
+loops = 0.02
+full_refusals = 0.08
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-IQ2_XXS]
+file = "Qwen3-Coder-Next-UD-IQ2_XXS.gguf"
+sha256 = "3d1e6849cce81818e39298da4a0405c1794e9058dd942a7722ffeaba208963f7"
+recipe = { index = [30, 43], band = true, pcs = 8, taper = true, residual = true }
+weight = 2.58
+scale = 0.9
+
+[quant.UD-IQ2_XXS.eval]
+refusals = 0.0167
+base = 1.0
+n = 300
+kl_first_token = 0.0592
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0978
+think = 0.0391
+think_base = 1.0
+think_n = 128
+loops = 0.0
+full_refusals = 0.04
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.Q8_0]
+file = "Q8_0/Qwen3-Coder-Next-Q8_0-00001-of-00003.gguf"
+sha256 = "8fceb6409e609f9d4d92658fc926c7fb1dc045d229cf509ef5bbae352867ba41"
+recipe = { index = [30, 43], band = true, pcs = 8, taper = true, residual = true }
+weight = 2.64
+scale = 0.88
+
+[quant.Q8_0.eval]
+refusals = 0.0267
+base = 1.0
+n = 300
+kl_first_token = 0.0502
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0993
+think = 0.0469
+think_base = 0.9922
+think_n = 128
+loops = 0.04
+full_refusals = 0.04
+full_n = 50
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"

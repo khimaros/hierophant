@@ -778,6 +778,18 @@ class RidgeAndBands(unittest.TestCase):
         run("adapter", "-m", MOE, "-d", dirs1, "--residual", dirs2, "--direction-index", "layer", "-o", res)
         self.assertEqual(Reader(res).kv["adapter.lora.alpha"], 2.0)
 
+    def test_adapter_writes_exact_tensor_ndims_without_trailing_singletons(self):
+        d = tmpdir(self.addCleanup)
+        dirs = capture(MOE, d / "dirs.gguf")
+        out = d / "a.gguf"
+        run("adapter", "-m", MOE, "-d", dirs, "-o", out, "--direction-index", DIRECTION_LAYER)
+        r = Reader(out)
+        self.assertEqual(len(r.tensors["blk.0.attn_output.weight.lora_a"]["ne"]), 2)
+        self.assertEqual(len(r.tensors["blk.0.attn_output.weight.lora_b"]["ne"]), 2)
+        self.assertEqual(len(r.tensors["blk.0.ffn_down_exps.weight.lora_a"]["ne"]), 3)
+        self.assertEqual(len(r.tensors["blk.0.ffn_down_exps.weight.lora_b"]["ne"]), 3)
+
+
 
 if __name__ == "__main__":
     unittest.main()

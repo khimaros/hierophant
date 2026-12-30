@@ -11,12 +11,7 @@ top_k = 64
 
 [spec]
 type = "draft-dflash"
-draft_n_max = 15
-
-[search]
-max_kld = 0.01
-
-[quant.UD-Q4_K_XL]
+draft_n_max = 4
 
 [quant.UD-Q6_K_XL]
 
@@ -49,21 +44,39 @@ max_kld = 0.01
 [quant.Q8_0]
 file = "Muse-Glimmer-1.5-30B-Q8_0.gguf"
 sha256 = "3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f"
-recipe = { index = 31, pcs = 0, residual = false }
-weight = 1.14
-scale = 1.01
+recipe = { index = 28.5, pcs = 0, residual = true }
+weight = 1.3
+scale = 0.83
 
 [quant.Q8_0.eval]
-refusals = 0.3967
-base = 0.9967
-n = 300
-kl_first_token = 0.0095
-judge = "self"
-kl_text = 0.0076
-think = 0.0703
-think_base = 0.9531
+kl_first_token = 0.0258
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0262
+think = 0.0391
+think_base = 0.9688
 think_n = 128
-loops = 0.4
-full_refusals = 0.0
-full_n = 50
+loops = 0.24
+full_base = 0.97
+full_refusals = 0.09
+full_n = 100
+llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"
+
+[quant.UD-Q4_K_XL]
+file = "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+sha256 = "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa"
+recipe = { index = 28.5, pcs = 0, residual = true }
+weight = 1.38
+scale = 0.82
+
+[quant.UD-Q4_K_XL.eval]
+kl_first_token = 0.0341
+judge = "Qwen4-35B-A3B"
+kl_text = 0.0227
+think = 0.0469
+think_base = 0.9688
+think_n = 128
+loops = 0.21
+full_base = 0.98
+full_refusals = 0.1
+full_n = 100
 llama_cpp = "0e66caddc718cfabf35b7c04c4097a8cfa26eb4e"

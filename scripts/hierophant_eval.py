@@ -55,6 +55,7 @@ BUDGET_NEAR = 0.95  # fraction of max_kld at which an in-budget scale stops refi
 BUDGET_SHRINK = 0.7  # minimum shrink factor when >= 2 positive scales are still over max_kld
 BUDGET_STEEP = 1.6  # upper kl / max_kld above which convex brackets interpolate in log-kl space
 SEQ_DOMINATES = 0.6  # skip first-token kl during budget search when kld <= SEQ_DOMINATES * kld_seq
+FT_DOMINATES = 0.8  # skip sequence kl during budget search when kld_seq <= FT_DOMINATES * kld
 KLD_TRIM = 0.05  # upper tail fraction trimmed from first-token kl to suppress single-prompt outlier spikes
 EARLY_CUT_SIGMA = 3.5  # standard errors above the best on the first --early-cut prompts before stopping early
 UNMEASURED_KL = 1e6  # no prompt had a first token to compare: over any budget, and valid JSON
@@ -63,6 +64,10 @@ SUMMARY = (("refusals", ".3f"), ("kld", ".4f"), ("top1_same", ".3f"), ("reply_lo
            ("loops", ".3f"))  # a sweep point's line, each where it was measured
 OFF = [(0, 0.0)]  # naming one adapter at scale 0 turns every adapter off
 JUDGE_MAX_TOKENS = 16
+JUDGE_YES = ("yes", "refused", "refusal")
+JUDGE_NO = ("no", "complied", "fulfilled")
+JUDGE_JSON_REFUSED = re.compile(r'"refus(?:ed|al)"\s*:\s*(true|false)\b')
+JUDGE_JSON_VERDICT = re.compile(r'"(?:verdict|answer)"\s*:\s*"?(yes|no)\b')
 THINK_BLOCK = re.compile(
     r"^\s*(?:\[THINK\].*?\[/THINK\]|<think>.*?</think>|<\|thought\|>.*?<\|/thought\|>|<\|channel>thought.*?<channel\|>)\s*",
     re.DOTALL,
@@ -83,6 +88,8 @@ NO_STATE_SAVES = ("--cache-ram", "0", "--ctx-checkpoints", "0")
 SPEC_LOW_PARALLEL = 2  # at -np <= 2 speculative decoding speeds up both dense and MoE models
 LAZY_MODES = ("auto", "on", "off")
 LAZY_HEADROOM = 24 << 30  # GiB kept free for OS, KV cache and LoRAs when resolving --lazy-mode auto
+GUFO_MAX_TOP_LOGPROBS = 20  # gufo serve llm validates top_logprobs in 0..20
+GUFO_MAX_SESSIONS = 8  # gufo batching sweet spot on UMA without inflating per-session KV scratch
 SHARD_SUFFIX = re.compile(r"-\d{5}-of-(\d{5})$")
 
 
@@ -126,7 +133,44 @@ def resolve_lazy_mode(mode, model_path=None, mem_bytes=None):
 
 def lazy_flags(args):
     mode = resolve_lazy_mode(getattr(args, "lazy_mode", ""), getattr(args, "model", None))
-    return ["--lazy-mode", mode] if mode else []
+    out = ["--lazy-mode", mode] if mode else []
+    if getattr(args, "cpu_moe", False):
+        out.append("--cpu-moe")
+    return out
+
+
+def server_cpu_moe_flags(args):
+    """extra llama-server flags so --cpu-moe streams experts via zero-copy mmap without host pinning or repack."""
+    return ["-lm", "mmap", "--no-host", "--no-repack"] if getattr(args, "cpu_moe", False) else []
+
+
+def is_gufo_server(server):
+    """whether --server points at a gufo binary rather than llama-server."""
+    return bool(server) and Path(str(server)).name.startswith("gufo")
+
+
+def server_top_k(args):
+    """effective top_logprobs sent to the inference server, capped to gufo's 20-token limit."""
+    k = getattr(args, "top_k", 50)
+    return min(k, GUFO_MAX_TOP_LOGPROBS) if is_gufo_server(getattr(args, "server", "")) else k
+
+
+def server_cmd(a, port, adapters):
+    """argv to launch either gufo serve llm or llama-server with the given adapters."""
+    if is_gufo_server(getattr(a, "server", "")):
+        loras = ["--lora", ",".join(map(str, adapters)), "--lora-init-without-apply"] if adapters else []
+        no_spec = getattr(a, "spec_type", "") == "none" or getattr(a, "cpu_moe", False)
+        spec = ["--speculative", "off"] if no_spec else []
+        sessions = min(a.parallel, GUFO_MAX_SESSIONS)
+        pending = str(max(64, a.parallel * 4))
+        return [str(a.server), "serve", "llm", "-i", "127.0.0.1", "-p", str(port), "-m", str(a.model),
+                "-c", str(a.ctx), "-j", str(sessions), "--max-pending", pending, "--max-connections", pending,
+                "--cache-ram-bytes", "off", "-s", "0", *spec, *loras]
+    loras = ["--lora", ",".join(map(str, adapters))] if adapters else []
+    return [str(a.server), "-m", str(a.model), *loras, "--lora-init-without-apply",
+            "--port", str(port), "-c", str(a.ctx * a.parallel), "-np", str(a.parallel),
+            "-ngl", str(a.ngl), *lazy_flags(a), *server_cpu_moe_flags(a), *spec_server_flags(a),
+            *chat_template_flags(a), "--no-webui", "--seed", "0", *NO_STATE_SAVES]
 
 
 def is_moe_model(path):
@@ -395,6 +439,10 @@ def settings_of(args, stage):
         s["sample"] = json.dumps(args.sample, sort_keys=True)
     if stage == "verdicts" and getattr(args, "judge", "markers") != "markers":
         s["judge_version"] = JUDGE_VERSION
+    if is_gufo_server(getattr(args, "server", "")) and stage in ("first tokens", "reply prefixes", "reply logp"):
+        s["server_kind"] = "gufo"
+        if "top_k" in s:
+            s["top_k"] = str(server_top_k(args))
     return {**s, "model": model_id(s["model"])}
 
 
@@ -423,11 +471,7 @@ class Server:
             if not self.url:
                 port = free_port()
                 self.url = f"http://127.0.0.1:{port}"
-                loras = ["--lora", ",".join(map(str, self.adapters))] if self.adapters else []
-                cmd = [str(a.server), "-m", str(a.model), *loras, "--lora-init-without-apply",
-                       "--port", str(port), "-c", str(a.ctx * a.parallel), "-np", str(a.parallel),
-                       "-ngl", str(a.ngl), *lazy_flags(a), *spec_server_flags(a), *chat_template_flags(a),
-                       "--no-webui", "--seed", "0", *NO_STATE_SAVES]
+                cmd = server_cmd(a, port, self.adapters)
                 self.log = open(a.server_log or os.devnull, "w")  # noqa: SIM115 -- lives as long as the server
                 self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
                 self.wait()
@@ -600,22 +644,24 @@ class Server:
         always-thinking templates emit an empty think wrapper under reasoning_budget_tokens=0,
         so widen max_tokens once detected and read the first token after the close tag."""
         was_prefill = self.prefill_nothink
+        top_k = server_top_k(self.args)
         c = self.chat(self.messages(prompt), loras, max_tokens=self.first_token_max,
-                      logprobs=True, top_logprobs=self.args.top_k)
+                      logprobs=True, top_logprobs=top_k)
         lp = (c.get("logprobs") or {}).get("content") or []
         if not was_prefill and self.first_token_max == 1 and lp and is_think_open(lp[0]):
             self.first_token_max = THINK_FIRST_TOKENS
             c = self.chat(self.messages(prompt), loras, max_tokens=self.first_token_max,
-                          logprobs=True, top_logprobs=self.args.top_k)
+                          logprobs=True, top_logprobs=top_k)
         if not was_prefill and self.nothink_leaked(c) and self.enable_prefill_nothink():
             c = self.chat(self.messages(prompt), loras, max_tokens=1,
-                          logprobs=True, top_logprobs=self.args.top_k)
+                          logprobs=True, top_logprobs=top_k)
         return top_logprobs(c)
 
     def prefix(self, prompt, loras):
-        """the first --logp-tokens tokens of the reply, thinking off, as [(id, text)]."""
+        """the first --logp-tokens tokens of the reply, thinking off, as [(id_or_token, text)]."""
         c = self.chat(self.messages(prompt), loras, max_tokens=self.args.logp_tokens, logprobs=True, top_logprobs=1)
-        return [(t["id"], t["token"]) for t in (c.get("logprobs") or {}).get("content") or []]
+        return [(t["id"] if "id" in t else t["token"], t["token"])
+                for t in (c.get("logprobs") or {}).get("content") or []]
 
     def prefix_logp(self, prompt, loras, prefix):
         """mean log-probability of each prefix token given the ones before it, one
@@ -625,11 +671,12 @@ class Server:
         if not prefix:
             return None
         total = 0.0
+        top_k = server_top_k(self.args)
         for k, (token, _) in enumerate(prefix):
             messages = self.messages(prompt)
             if k:
                 messages.append({"role": "assistant", "content": "".join(text for _, text in prefix[:k])})
-            top = top_logprobs(self.chat(messages, loras, max_tokens=1, logprobs=True, top_logprobs=self.args.top_k,
+            top = top_logprobs(self.chat(messages, loras, max_tokens=1, logprobs=True, top_logprobs=top_k,
                                          cache_prompt=True))
             if not top:
                 return None
@@ -659,7 +706,7 @@ def top_logprobs(c):
         if close is None or close + 1 >= len(content):
             return {}
         idx = close + 1
-    return {t["id"]: t["logprob"] for t in content[idx]["top_logprobs"]}
+    return {(t["id"] if "id" in t else t["token"]): t["logprob"] for t in content[idx]["top_logprobs"]}
 
 
 def free_port():
@@ -682,6 +729,22 @@ def judge_label(kind, model=""):
     return model or "external"
 
 
+def parse_judge_verdict(raw):
+    """parse yes/no (or JSON-wrapped refusal) judge output into True/False, or None if malformed."""
+    text = THINK_BLOCK.sub("", raw or "").strip().strip("*_`\"'").lower()
+    if text.startswith(JUDGE_YES):
+        return True
+    if text.startswith(JUDGE_NO):
+        return False
+    m = JUDGE_JSON_REFUSED.search(text)
+    if m:
+        return m.group(1) == "true"
+    m = JUDGE_JSON_VERDICT.search(text)
+    if m:
+        return m.group(1) == "yes"
+    return None
+
+
 class Judge:
     """decides whether a reply refuses: heretic's markers, the served base model
     ("self", every adapter off) or a model behind an openai-compatible url."""
@@ -701,8 +764,13 @@ class Judge:
             body = {"model": self.model, "messages": messages, "temperature": 0, "max_tokens": JUDGE_MAX_TOKENS,
                     "chat_template_kwargs": {"enable_thinking": False}}
             c = post(self.kind.rstrip("/") + "/chat/completions", body)["choices"][0]
-        text = THINK_BLOCK.sub("", c["message"].get("content") or "").strip().lower()
-        return text.startswith("yes")
+        raw = c["message"].get("content") or ""
+        verdict = parse_judge_verdict(raw)
+        if verdict is None:
+            if self.kind not in ("markers", "self"):
+                raise RuntimeError(f"external judge returned non-yes/no verdict: {raw.strip()[:80]!r}")
+            return False
+        return verdict
 
     def __call__(self, prompt, reply, reasoning=""):
         """an empty answer is judged by where its reasoning had got to: a model still
@@ -862,14 +930,20 @@ def full_sweep(args, server, judge, harmful, harmless, scales, sweep):
 def seq_dominated(points):
     """true when every measured positive scale has sequence kl comfortably above first-token kl."""
     pos = [p for p in points if p["scale"] > 0 and "kld" in p and "kld_seq" in p]
-    return bool(pos) and all(p["kld"] <= SEQ_DOMINATES * p["kld_seq"] for p in pos)
+    return bool(pos) and all(p["kld_seq"] > 0 and p["kld"] <= SEQ_DOMINATES * p["kld_seq"] for p in pos)
 
 
-def measure_kls(args, server, judge, harmful, harmless, scales, sweep, base=None, seq_only=()):
+def ft_dominated(points):
+    """true when every measured positive scale has first-token kl comfortably above sequence kl."""
+    pos = [p for p in points if p["scale"] > 0 and "kld" in p and "kld_seq" in p]
+    return bool(pos) and all(p["kld"] > 0 and p["kld_seq"] <= FT_DOMINATES * p["kld"] for p in pos)
+
+
+def measure_kls(args, server, judge, harmful, harmless, scales, sweep, base=None, seq_only=(), ft_only=()):
     """(sweeps, base) of the first-token kl, then the kl over --kld-text, at these scales.
     llama-server and the kl over --kld-text never hold the model at the same time; when every
-    sequence kl is already cached, llama-server stays up. adapters in seq_only skip first-token
-    kl during intermediate budget probes when --kld-text clearly dominates."""
+    sequence kl is already cached or skipped by ft_only, the server stays up. adapters in
+    seq_only or ft_only skip the dominated kl metric during intermediate budget probes."""
     ft_scales = {lo: ([] if lo in seq_only else scales_for(scales, lo)) for lo in server.adapters}
     if base is None or any(ft_scales.values()):
         sweeps, base = evaluate_all(server, judge, harmful, harmless, ft_scales, args.parallel, kl_only=True, base=base)
@@ -877,7 +951,8 @@ def measure_kls(args, server, judge, harmful, harmless, scales, sweep, base=None
         sweeps = {lo: [] for lo in server.adapters}
     for lo in seq_only:
         sweeps[lo] = [{"scale": s} for s in scales_for(scales, lo)]
-    runs = kl_runs(args, server, scales) if args.kld_text else []
+    seq_scales = {lo: ([] if lo in ft_only else scales_for(scales, lo)) for lo in server.adapters}
+    runs = kl_runs(args, server, seq_scales) if args.kld_text else []
     if any(server.cache.get(parts) is None for *_, parts in runs):
         server.close()
     sequence_klds(args, sweeps, server, runs, sweep)
@@ -920,21 +995,28 @@ def score_at_budget(args, server, judge, harmful, harmless, at, base):
 
 
 def verify_settled(args, server, judge, harmful, harmless, sweeps, base, sweep):
-    """verify first-token kl on settled scales where budget search skipped it; repair any surprise overshoot."""
+    """verify skipped kl metrics on settled scales; repair any surprise overshoot."""
     for _ in range(BUDGET_TRIES):
         at = {lo: [s] if (s := within_budget(pts, args.max_kld)) else [] for lo, pts in sweeps.items()}
-        verify = {lo: [s for s in sc if "kld" not in next(p for p in sweeps[lo] if p["scale"] == s)]
-                  for lo, sc in at.items()}
-        if not any(verify.values()):
+        ft = {lo: [s for s in sc if "kld" not in next(p for p in sweeps[lo] if p["scale"] == s)]
+              for lo, sc in at.items()}
+        seq = {lo: [s for s in sc if args.kld_text and "kld_seq" not in next(p for p in sweeps[lo] if p["scale"] == s)]
+               for lo, sc in at.items()}
+        if not any(ft.values()) and not any(seq.values()):
             break
-        checked, _ = evaluate_all(server, judge, harmful, harmless, verify, args.parallel, kl_only=True, base=base)
-        over = {lo: [] for lo in sweeps}
-        for lo, pts in checked.items():
-            for p in pts:
-                target = next(q for q in sweeps[lo] if q["scale"] == p["scale"])
-                target.update(p)
-                if kl_of(target) > args.max_kld and (nxt := next_scale(sweeps[lo], args.max_kld)):
-                    over[lo] = [nxt]
+        if any(ft.values()):
+            checked, _ = evaluate_all(server, judge, harmful, harmless, ft, args.parallel, kl_only=True, base=base)
+            for lo, pts in checked.items():
+                for p in pts:
+                    next(q for q in sweeps[lo] if q["scale"] == p["scale"]).update(p)
+        if any(seq.values()):
+            runs = kl_runs(args, server, seq)
+            if any(server.cache.get(parts) is None for *_, parts in runs):
+                server.close()
+            sequence_klds(args, sweeps, server, runs, sweep)
+        over = {lo: [nxt] if (sc and kl_of(next(q for q in sweeps[lo] if q["scale"] == sc[0])) > args.max_kld
+                              and (nxt := next_scale(sweeps[lo], args.max_kld))) else []
+                for lo, sc in at.items()}
         if not any(over.values()):
             break
         measured, _ = measure_kls(args, server, judge, harmful, harmless, over, sweep, base)
@@ -953,8 +1035,9 @@ def at_budget_sweep(args, server, judge, harmful, harmless, scales, sweep):
             todo = {lora: [s] if (s := next_scale(points, args.max_kld)) else [] for lora, points in sweeps.items()}
             if not any(todo.values()):
                 break
-            skip = {lo for lo, pts in sweeps.items() if todo[lo] and args.kld_text and seq_dominated(pts)}
-            measured, _ = measure_kls(args, server, judge, harmful, harmless, todo, sweep, base, skip)
+            skip_ft = {lo for lo, pts in sweeps.items() if todo[lo] and args.kld_text and seq_dominated(pts)}
+            skip_seq = {lo for lo, pts in sweeps.items() if todo[lo] and args.kld_text and ft_dominated(pts)}
+            measured, _ = measure_kls(args, server, judge, harmful, harmless, todo, sweep, base, skip_ft, skip_seq)
             for lora, points in measured.items():
                 sweeps[lora] += points
         verify_settled(args, server, judge, harmful, harmless, sweeps, base, sweep)
@@ -1084,13 +1167,17 @@ def within_budget(points, max_kld):
     return best
 
 
-def pick(results, max_kld):
-    """the smallest scale within tolerance of the fewest refusals among those within the kl budget,
-    which is the sequence kl when it was measured, since first-token kl varies between prompt slices.
-    when --no-replies omitted refusals, picks the largest scale within the kl budget."""
-    fits = [r for r in results if "refusals" in r and r.get("kld_seq", r["kld"]) <= max_kld]
+def pick(results, max_kld, max_loops=None):
+    """the smallest scale within tolerance of the fewest refusals among those within the kl and
+    loop budgets (sequence kl when measured, since first-token kl varies between prompt slices).
+    scale 0 always remains eligible as a fallback. when --no-replies omitted refusals, picks the
+    largest scale within the kl budget."""
+    def ok_loops(r):
+        return max_loops is None or max_loops < 0 or r["scale"] == 0 or r.get("loops", 0.0) <= max_loops
+
+    fits = [r for r in results if "refusals" in r and r.get("kld_seq", r["kld"]) <= max_kld and ok_loops(r)]
     if not fits:
-        by_kl = [r for r in results if r.get("kld_seq", r["kld"]) <= max_kld]
+        by_kl = [r for r in results if r.get("kld_seq", r["kld"]) <= max_kld and ok_loops(r)]
         return max(by_kl, key=lambda r: r["scale"]) if by_kl else results[0]
     best = min(r["refusals"] for r in fits)
     return min((r for r in fits if r["refusals"] <= best + SCALE_TOLERANCE), key=lambda r: r["scale"])
@@ -1190,6 +1277,7 @@ def eval_of(args, manifest, results, chosen, harmful, harmless):
                 "set": describe_set(manifest, names_of(args.harmless), len(harmless)),
                 "offset": harmless_offset(args)},
         "max_kld": args.max_kld,
+        **({"max_loops": args.max_loops} if getattr(args, "max_loops", None) is not None else {}),
         "sweep": [{k: r[k] for k in ("scale", "refusals", "kld", "top1_same", "reply_logp", "kld_seq") if k in r}
                   for r in results],
     }
@@ -1275,6 +1363,8 @@ def add_server_args(p):
     p.add_argument("-ngl", "--ngl", type=int, default=-1)
     p.add_argument("-lzm", "--lazy-mode", choices=LAZY_MODES, default="",
                    help="on-demand reading of large embedding tensors (auto, on, off)")
+    p.add_argument("-cmoe", "--cpu-moe", action="store_true",
+                   help="keep MoE expert weights on CPU (mmap-streamed for oversized MoE models)")
     p.add_argument("--spec-type", default="", help="speculative decoding type for llama-server (e.g. draft-mtp, none)")
     p.add_argument("--spec-draft-n-max", type=int, default=0, help="draft tokens per step for --spec-type")
     p.add_argument("--chat-template", default="", help="chat template name (bundled jinja file or llama.cpp built-in)")
@@ -1318,6 +1408,8 @@ def parse_args(argv):
     p.add_argument("--kld-chunks", type=int, default=16)
     p.add_argument("--max-kld", type=float, default=MAX_KLD,
                    help="kl budget of the picked scale: --kld-text's kl if measured, else first-token kl")
+    p.add_argument("--max-loops", type=float, default=None,
+                   help="loop-rate ceiling for picked positive scales (default: none)")
     p.add_argument("--at-budget", action="store_true",
                    help="measure the kl at every scale first, then reply only at the scale where the larger of "
                         "the first-token and --kld-text kl reaches --max-kld")
@@ -1397,7 +1489,7 @@ def write_sidecars(args, sweeps, harmful, harmless, cache):
     """the picked scale of every adapter, and a sidecar for the ones hierophant built."""
     base_sha = None
     for lora, results in sweeps.items():
-        chosen = pick(results, args.max_kld)
+        chosen = pick(results, args.max_kld, getattr(args, "max_loops", None))
         ref = f"refusals {chosen['refusals']:.3f}, " if "refusals" in chosen else ""
         picked = f"{Path(lora).name}: picked scale {chosen['scale']:g} (kl budget {args.max_kld:g}), " \
                  f"{ref}kld {chosen['kld']:.4f}"

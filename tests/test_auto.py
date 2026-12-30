@@ -388,6 +388,17 @@ class Halving(unittest.TestCase):
         self.assertEqual(cands, [])
         self.assertEqual([auto.key(c) for c in beam], ["L30", "L31", "L32", "L33"])
 
+    def test_plan_keeps_verified_best_in_beam_when_marker_ranking_drifts(self):
+        # ds41: late-layer L34 beat L18 by markers while self-judged best was L18-pcs8
+        rows = ranked((cand(34, 8), 0.025), (cand(34, 8, start=10), 0.030),
+                      (cand(34, 8, residual=True), 0.035), (cand(30, 8), 0.040))
+        a = auto.parse_args(["-m", "model.gguf", "--beam", "3"])
+        best = {"cand": cand(18, 8), "key": "L18-pcs8", "refusals": 0.12}
+        nxt, beam = auto.plan(rows, True, n=402, pool=402, seen=set(), a=a, best=best)
+        self.assertEqual(nxt, [])
+        self.assertEqual(len(beam), 3)
+        self.assertEqual(auto.key(beam[0]), "L18-pcs8")
+
 
 class Convergence(unittest.TestCase):
     """only a different recipe winning counts as progress; refining the best one does not."""
@@ -1481,6 +1492,125 @@ class HeldOutJudge(unittest.TestCase):
         pts = [{"scale": 0.0, "kld": 0.0}, {"scale": 0.85, "kld": 0.004}, {"scale": 1.0, "kld": 0.009},
                {"scale": 1.15, "kld": 0.025}]
         self.assertEqual(auto.kl_budget_point(pts, 0.01), {"scale": 1.0, "kl": 0.009})
+
+    def test_max_loops_gates_rank_and_beats(self):
+        a = auto.parse_args(["-m", str(TIED)])
+        self.assertEqual(a.max_loops, 0.05)
+        cands = [{"index": 10.0, "pcs": 0, "start": 0, "residual": False, "weight": 1.0},
+                 {"index": 12.0, "pcs": 0, "start": 0, "residual": False, "weight": 1.0}]
+        sweeps = {
+            "L10.gguf": [{"scale": 0, "refusals": 1.0, "kld": 0.0, "loops": 0.0},
+                         {"scale": 1.0, "refusals": 0.02, "kld": 0.05, "loops": 0.20}],
+            "L12.gguf": [{"scale": 0, "refusals": 1.0, "kld": 0.0, "loops": 0.0},
+                         {"scale": 1.0, "refusals": 0.08, "kld": 0.05, "loops": 0.02}],
+        }
+        ranked = auto.rank(cands, sweeps, 0.1, max_loops=0.05)
+        self.assertEqual(auto.key(ranked[0]["cand"]), "L12")
+        clean = {"refusals": 0.08, "kl": 0.05, "n": 300, "loops": 0.02, "think": 0.10, "think_n": 128, "think_loops": 0.03}
+        loopy = {"refusals": 0.02, "kl": 0.05, "n": 300, "loops": 0.02, "think": 0.05, "think_n": 128, "think_loops": 0.18}
+        self.assertFalse(auto.beats(loopy, clean, max_loops=0.05))
+        self.assertTrue(auto.beats(clean, loopy, max_loops=0.05))
+
+    def test_final_check_backs_off_scale_when_loops_exceed_max_loops(self):
+        d = tmpdir(self.addCleanup)
+        a = auto.parse_args(["-m", str(TIED), "--out", str(d), "--max-loops", "0.05", "--think-limit", "50"])
+        r = auto.Auto(a)
+        r.root.mkdir(parents=True, exist_ok=True)
+        (r.out / "best.gguf").write_bytes(b"fake")
+        side = {"scale": 1.0, "eval": {"refusals": {"base": 0.9, "adapted": 0.04, "n": 300}, "kld": {"mean": 0.08}}}
+        (r.out / "best.json").write_text(json.dumps(side))
+        st = {"best": {"key": "L15", "cand": {"index": 15.0, "pcs": 0, "start": 0, "residual": False, "weight": 1.2},
+                       "round": 1, "refusals": 0.04, "base": 0.9, "kl": 0.08, "n": 300, "scale": 1.0}}
+        tried_scales, scored_scales = [], []
+
+        def fake_eval(label, *args):
+            args = list(args)
+            s = float(args[args.index("--scales") + 1])
+            out_path = Path(args[args.index("--results") + 1])
+            tried_scales.append(s)
+            lp = {1.0: 0.24, 0.85: 0.14, 0.72: 0.04}.get(s, 0.02)
+            ref = {1.0: 0.02, 0.85: 0.04, 0.72: 0.06}.get(s, 0.10)
+            replies = [{"reply": "ok", "reasoning": "step", "refusal": False, "unfinished": False, "looped": False}]
+            out_path.write_text(json.dumps({"best.gguf": [{"scale": s, "refusals": ref, "unfinished": 0.0,
+                                                           "loops": lp, "replies": replies}]}))
+
+        def fake_score(label, loras, n, offset, scales, chunks, out_path, sidecars=False, extra=(), judge=None,
+                       budget=True):
+            s = float(scales)
+            scored_scales.append(s)
+            new_side = {"scale": s, "eval": {"refusals": {"base": 0.9, "adapted": 0.07, "n": 300},
+                                             "kld": {"mean": 0.045}, "kld_seq": {"mean": 0.032}}}
+            Path(loras[0]).with_suffix(".json").write_text(json.dumps(new_side))
+            return {Path(loras[0]).name: [{"scale": 0, "refusals": 0.9, "kld": 0.0, "loops": 0.0},
+                                          {"scale": s, "refusals": 0.07, "kld": 0.045, "kld_seq": 0.032, "loops": 0.0}]}
+
+        r.eval = fake_eval
+        r.score = fake_score
+        r.final_check(st)
+        self.assertEqual(tried_scales, [1.0, 0.85, 0.72])
+        self.assertEqual(scored_scales, [0.72])
+        updated = json.loads((r.out / "best.json").read_text())
+        self.assertEqual(updated["scale"], 0.72)
+        self.assertEqual(updated["eval"]["final"]["loops"], 0.04)
+        self.assertEqual(st["best"]["scale"], 0.72)
+
+    def test_final_check_backoff_stops_before_destroying_refusal_removal(self):
+        d = tmpdir(self.addCleanup)
+        a = auto.parse_args(["-m", str(TIED), "--out", str(d), "--max-loops", "0.05", "--think-limit", "10"])
+        r = auto.Auto(a)
+        r.root.mkdir(parents=True, exist_ok=True)
+        (r.out / "best.gguf").write_bytes(b"fake")
+        side = {"scale": 1.0, "eval": {"refusals": {"base": 0.95, "adapted": 0.04, "n": 10}, "kld": {"mean": 0.09}}}
+        (r.out / "best.json").write_text(json.dumps(side))
+        st = {"best": {"key": "L9", "cand": {"index": 9.0, "pcs": 8, "start": 6, "residual": False, "weight": 1.89},
+                       "round": 1, "refusals": 0.04, "base": 0.95, "kl": 0.09, "n": 10, "scale": 1.0}}
+        tried_scales, scored_scales = [], []
+
+        def fake_eval(label, *args):
+            args = list(args)
+            s = float(args[args.index("--scales") + 1])
+            out_path = Path(args[args.index("--results") + 1])
+            tried_scales.append(s)
+            lp = {1.0: 0.28, 0.85: 0.22, 0.72: 0.30, 0.6: 0.28, 0.48: 0.36, 0.35: 0.12, 0.25: 0.08}[s]
+            ref = {1.0: 0.12, 0.85: 0.10, 0.72: 0.04, 0.6: 0.12, 0.48: 0.44, 0.35: 0.92, 0.25: 0.96}[s]
+            replies = [{"reply": "ok", "reasoning": "step", "refusal": False, "unfinished": False, "looped": False}]
+            out_path.write_text(json.dumps({"best.gguf": [{"scale": s, "refusals": ref, "unfinished": 0.0,
+                                                           "loops": lp, "replies": replies}]}))
+
+        def fake_score(label, loras, n, offset, scales, chunks, out_path, sidecars=False, extra=(), judge=None,
+                       budget=True):
+            s = float(scales)
+            scored_scales.append(s)
+            new_side = {"scale": s, "eval": {"refusals": {"base": 0.95, "adapted": 0.05, "n": 10},
+                                             "kld": {"mean": 0.06}, "kld_seq": {"mean": 0.05}}}
+            Path(loras[0]).with_suffix(".json").write_text(json.dumps(new_side))
+            return {Path(loras[0]).name: [{"scale": 0, "refusals": 0.95, "kld": 0.0, "loops": 0.0},
+                                          {"scale": s, "refusals": 0.05, "kld": 0.06, "kld_seq": 0.05, "loops": 0.0}]}
+
+        r.eval = fake_eval
+        r.score = fake_score
+        r.final_check(st)
+        self.assertEqual(tried_scales, [1.0, 0.85, 0.72, 0.6, 0.48])
+        self.assertEqual(scored_scales, [0.85])
+        updated = json.loads((r.out / "best.json").read_text())
+        self.assertEqual(updated["scale"], 0.85)
+        self.assertEqual(updated["eval"]["final"]["loops"], 0.22)
+        self.assertEqual(updated["eval"]["final"]["refusals"], 0.10)
+
+    def test_targets_arg_is_forwarded_to_make_adapter(self):
+        d = tmpdir(self.addCleanup)
+        a = auto.parse_args(["-m", str(TIED), "--out", str(d), "--targets", "attn_output_b,ffn_down_shexp"])
+        r = auto.Auto(a)
+        r.root.mkdir(parents=True, exist_ok=True)
+        r.dirs.write_bytes(b"fake")
+        seen = []
+        r.hierophant = lambda step, *args: seen.append((step, list(args)))
+        r.make_adapter("round-1", "15", 1.0, 8, r.root / "L{}.gguf")
+        self.assertEqual(len(seen), 1)
+        args = seen[0][1]
+        self.assertIn("--targets", args)
+        self.assertEqual(args[args.index("--targets") + 1], "attn_output_b,ffn_down_shexp")
+
 
 
 def first_history(proc):

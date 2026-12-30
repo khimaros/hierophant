@@ -415,6 +415,82 @@ class AimbotMetadata(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("--spec-type draft-mtp --spec-draft-n-max 3", p.stdout)
 
+    def test_aimbot_dict_row_parses_thinking_effort_dflash_cap_and_offloads(self):
+        d = tmpdir(self.addCleanup)
+        exe = d / "aimbot"
+        rows = json.dumps({"matched": 1, "rows": [{
+            "repo": {"value": "meta-models/Muse-Glimmer-1.5-30B", "text": "meta-models/Muse-Glimmer-1.5-30B"},
+            "rung": {"repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF", "quant": "Q8_0", "fits": True},
+            "license": {"value": "apache-2.0", "text": "apache-2.0 permissive"},
+            "think": {"value": "low / medium / high / xhigh", "text": "low / medium / high / xhigh"},
+            "profiles": {"value": "thinking", "text": "thinking"},
+            "spec": {"value": "draft-dflash", "text": "draft-dflash n15"},
+            "size": {"value": 29.3, "text": "29.3 +d -l"},
+        }]})
+        argv = json.dumps({"text": "llama-server --spec-type draft-dflash --spec-draft-n-max 15 --temp 1 --top-p 0.95"})
+        exe.write_text(f"#!/bin/sh\nif [ \"$1\" = argv ]; then printf '%s' '{argv}'; else printf '%s' '{rows}'; fi\n")
+        exe.chmod(0o755)
+        self.assertEqual(config.aimbot_license("unsloth/Muse-Glimmer-1.5-30B-GGUF", aimbot=str(exe)),
+                         ("apache-2.0", False))
+        self.assertEqual(config.aimbot_spec("unsloth/Muse-Glimmer-1.5-30B-GGUF", aimbot=str(exe)),
+                         {"type": "draft-dflash", "draft_n_max": 4})
+        hints = config.aimbot_hints("unsloth/Muse-Glimmer-1.5-30B-GGUF", "Q8_0", aimbot=str(exe), gufo="")
+        self.assertTrue(hints["always_thinking"])
+        self.assertEqual(hints["think_effort"], "low")
+        self.assertEqual(hints["lazy_mode"], "on")
+        self.assertFalse(hints["cpu_moe"])
+        self.assertEqual(hints["spec"], {"type": "draft-dflash", "draft_n_max": 4})
+        text = config.new_config("unsloth/Muse-Glimmer-1.5-30B-GGUF", aimbot=str(exe))
+        parsed = tomllib.loads(text)
+        self.assertTrue(parsed["model"]["always_thinking"])
+        self.assertEqual(parsed["spec"], {"type": "draft-dflash", "draft_n_max": 4})
+
+    def test_aimbot_runtime_flags_emit_cpu_moe_minimal_effort_and_gufo_without_overriding(self):
+        d = tmpdir(self.addCleanup)
+        exe = d / "aimbot"
+        gufo = d / "gufo"
+        gufo.write_text("#!/bin/sh\nexit 0\n")
+        gufo.chmod(0o755)
+        rows = json.dumps({"matched": 1, "rows": [{
+            "repo": {"value": "deepseek-ai/DeepSeek-V4.1-Flash-1214", "text": "deepseek-ai/DeepSeek-V4.1-Flash-1214"},
+            "rung": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "quant": "UD-IQ2_XXS", "fits": False},
+            "license": {"value": "mit", "text": "mit permissive"},
+            "think": {"value": "none / minimal / max", "text": "none / minimal / max"},
+            "profiles": {"value": "thinking", "text": "thinking"},
+            "spec": {"value": "draft-dspark", "text": "draft-dspark n3"},
+            "size": {"value": 121.4, "text": "121.4 +d -l"},
+        }]})
+        exe.write_text(f"#!/bin/sh\nprintf '%s' '{rows}'\n")
+        exe.chmod(0o755)
+        flags = config.aimbot_runtime_flags(
+            "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "UD-IQ2_XXS",
+            config=None, machine={}, cli_args=[], command="build", aimbot=str(exe), gufo=str(gufo),
+        )
+        self.assertIn("--lazy-mode", flags)
+        self.assertIn("--cpu-moe", flags)
+        self.assertIn("--think-effort", flags)
+        self.assertEqual(flags[flags.index("--think-effort") + 1], "minimal")
+        self.assertIn("--server", flags)
+        self.assertEqual(flags[flags.index("--server") + 1], str(gufo))
+        self.assertIn("--targets", flags)
+        self.assertEqual(flags[flags.index("--targets") + 1], "attn_output_b,ffn_down_shexp,ffn_down_exps")
+        self.assertNotIn("--always-thinking", flags)
+        # cpu_moe skips speculative drafting on streaming MoE
+        self.assertNotIn("--spec-type", flags)
+        # explicit CLI or config flags are never overridden
+        overridden = config.aimbot_runtime_flags(
+            "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "UD-IQ2_XXS",
+            config={"search": {"targets": "attn_output_b"}},
+            machine={"defaults": {"lazy_mode": "off"}},
+            cli_args=["--server", "/custom/llama-server"],
+            command="build", aimbot=str(exe), gufo=str(gufo),
+        )
+        self.assertNotIn("--server", overridden)
+        self.assertNotIn("--targets", overridden)
+        self.assertNotIn("--lazy-mode", overridden)
+        # inkling2_loop falls back to serial-fallback under gufo LoRA, so keep it on llama-server
+        self.assertNotIn("thinkingmachines/Inkling-2-Mini", config.GUFO_LORA_TARGETS)
+
 
 class RankKRecipe(unittest.TestCase):
     """multi-layer rank-k recipes parse, name, and round-trip through TOML configs."""
@@ -527,3 +603,25 @@ class RankKRecipe(unittest.TestCase):
         ev = parsed["quant"]["Q8_0"]["eval"]
         self.assertNotIn("refusals", ev)
         self.assertEqual((ev["full_base"], ev["full_refusals"], ev["full_n"], ev["judge"]), (0.96, 0.02, 100, "self"))
+
+    def test_max_loops_flows_to_search_flags(self):
+        cfg = {"model": {"name": "M", "repo": "org/M-GGUF", "license": "apache-2.0"},
+               "search": {"max_loops": 0.03}, "quant": {"Q8_0": {}}}
+        flags = config.search_flags(cfg)
+        self.assertIn("--max-loops", flags)
+        self.assertEqual(flags[flags.index("--max-loops") + 1], "0.03")
+
+    def test_cpu_moe_flows_to_search_flags(self):
+        cfg = {"model": {"name": "M", "repo": "org/M-GGUF", "license": "apache-2.0"},
+               "search": {"cpu_moe": True}, "quant": {"Q8_0": {}}}
+        self.assertEqual(config.search_flags(cfg), ["--cpu-moe"])
+        cfg_off = {"model": {"name": "M", "repo": "org/M-GGUF", "license": "apache-2.0"},
+                   "search": {"cpu_moe": False}, "quant": {"Q8_0": {}}}
+        self.assertEqual(config.search_flags(cfg_off), [])
+
+    def test_targets_flows_to_search_flags(self):
+        cfg = {"model": {"name": "M", "repo": "org/M-GGUF", "license": "apache-2.0"},
+               "search": {"targets": "attn_output_b,ffn_down_shexp,ffn_down_exps"}, "quant": {"Q8_0": {}}}
+        self.assertEqual(config.search_flags(cfg), ["--targets", "attn_output_b,ffn_down_shexp,ffn_down_exps"])
+
+

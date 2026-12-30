@@ -23,8 +23,8 @@ RECIPE = re.compile(
 DIGITS = 4  # of a score in a config
 WEIGHT_MATCH = 1e-6  # a config's weight is the sidecar's, printed with %g
 # [search] keys a model's config may set, which are hierophant build's flags of those names
-SEARCH_KEYS = ("beam", "chat_template", "first_pcs", "first_prompts", "indices", "max_candidates", "max_kld",
-               "report_prompts", "think_budget", "think_effort", "think_prompts")
+SEARCH_KEYS = ("beam", "chat_template", "cpu_moe", "first_pcs", "first_prompts", "indices", "max_candidates", "max_kld",
+               "max_loops", "report_prompts", "targets", "think_budget", "think_effort", "think_prompts")
 TEMPLATE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")  # plain llama.cpp template name, never a path
 # [defaults] keys of the machine's file, and the flag each one sets
 MACHINE_FLAGS = {"ngl": "-ngl", "parallel": "-np", "lazy_mode": "--lazy-mode", "judge": "--judge",
@@ -141,7 +141,13 @@ def search_flags(config):
     tpl = search.get("chat_template")
     if tpl is not None and (not isinstance(tpl, str) or ".." in tpl or not TEMPLATE_NAME.match(tpl)):
         raise ConfigError(f"invalid chat_template: {tpl!r}")
-    out = [x for k, v in search.items() for x in flag("--" + k.replace("_", "-"), v)]
+    out = []
+    for k, v in search.items():
+        if isinstance(v, bool):
+            if v:
+                out.append("--" + k.replace("_", "-"))
+        else:
+            out += flag("--" + k.replace("_", "-"), v)
     if (config or {}).get("model", {}).get("always_thinking") is True:
         out.append("--always-thinking")
     return out
@@ -318,7 +324,12 @@ def summary(configs):
     for stem, c in configs.items():
         for quant, q in c.get("quant", {}).items():
             r, e = q.get("recipe"), q.get("eval", {})
-            scores = f"refusals {e['refusals']:.3f} on {e['n']}" if e else "not scored"
+            if "refusals" in e:
+                scores = f"refusals {e['refusals']:.3f} on {e['n']}"
+            elif "full_refusals" in e:
+                scores = f"full refusals {e['full_refusals']:.3f} on {e['full_n']}"
+            else:
+                scores = "not scored"
             lines.append(f"{stem} {quant}: {recipe_name(r) if r else 'no recipe'}, {scores}")
     return "\n".join(lines)
 
@@ -380,6 +391,18 @@ def run_best(repo, quant, machine):
 
 
 AIMBOT_TIMEOUT = 10
+AIMBOT_COLUMNS = "license,think,spec,profiles,size"
+DFLASH_MAX_DRAFT = 4  # cap wide DFlash blocks (e.g. 15) on integrated GPUs
+THINK_OFF_LEVELS = frozenset({"none", "off"})
+LOWEST_THINK_EFFORTS = ("minimal", "low")
+# gufo-supported base models with full batched residual-write LoRA support
+# (Inkling-2-Mini excluded: gufo falls back to plan=serial-fallback under LoRA, slower than llama-server)
+GUFO_LORA_TARGETS = {
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": "attn_output_b,ffn_down_shexp,ffn_down_exps",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": "attn_output_b,ffn_down_shexp,ffn_down_exps",
+    "Qwen/Qwen4-35B-A3B": "attn_output,ssm_out,ffn_down_shexp,ffn_down_exps",
+    "Qwen/Qwen3.8-27B": "attn_output,ssm_out,ffn_down",
+}
 
 
 def aimbot_exe(aimbot="aimbot"):
@@ -387,37 +410,92 @@ def aimbot_exe(aimbot="aimbot"):
     return exe if exe and Path(exe).is_file() else None
 
 
-def aimbot_row(repo, aimbot="aimbot"):
-    """matching row from aimbot's registry for repo, or None."""
+def gufo_exe(gufo=None):
+    """path to an installed gufo binary, or None (passing gufo='' disables auto-detection)."""
+    if gufo is not None:
+        return gufo if gufo and Path(gufo).is_file() else None
+    found = shutil.which("gufo")
+    if found:
+        return found
+    local = Path.home() / ".local" / "bin" / "gufo"
+    return str(local) if local.is_file() else None
+
+
+def host_ram_gib():
+    """host RAM in GiB from /proc/meminfo, or 0 where unavailable."""
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return max(1, int(line.split()[1]) // (1024 * 1024))
+    except OSError:
+        pass
+    return 0
+
+
+def aimbot_cell(row, key, field="value"):
+    """read a string or {'value': ..., 'text': ...} cell from an aimbot JSON row."""
+    cell = (row or {}).get(key)
+    if isinstance(cell, dict):
+        return str(cell.get(field) or cell.get("value") or "")
+    return str(cell or "")
+
+
+def aimbot_row(repo, quant="", aimbot="aimbot", extra=()):
+    """matching row from aimbot's registry for repo (and quant when given), or None."""
     exe = aimbot_exe(aimbot)
     if not exe:
         return None
     name = GGUF_SUFFIX.sub("", repo.rpartition("/")[2])
+    ram = host_ram_gib()
+    ram_args = ["--ram", str(ram)] if ram else []
     for query in dict.fromkeys((name, name.replace("-", " "))):
         try:
-            p = subprocess.run([exe, "--all", "--grep", query, "--columns", "license", "--json"],
+            p = subprocess.run([exe, "--all", "--ladder", "--grep", query, "--columns", AIMBOT_COLUMNS,
+                                *ram_args, *extra, "--json"],
                                capture_output=True, text=True, check=False, timeout=AIMBOT_TIMEOUT)
             rows = json.loads(p.stdout).get("rows", []) if p.returncode == 0 else []
         except (OSError, ValueError, subprocess.SubprocessError):
             return None
-        row = (next((r for r in rows if (r.get("rung") or {}).get("repo", "").lower() == repo.lower()), None)
-               or next((r for r in rows if r.get("repo", "").rpartition("/")[2].lower() == name.lower()), None))
+        row = (next((r for r in rows if quant and (r.get("rung") or {}).get("repo", "").lower() == repo.lower()
+                     and (r.get("rung") or {}).get("quant", "").lower() == quant.lower()), None)
+               or next((r for r in rows if (r.get("rung") or {}).get("repo", "").lower() == repo.lower()), None)
+               or next((r for r in rows if aimbot_cell(r, "repo").rpartition("/")[2].lower() == name.lower()), None))
         if row:
             return row
     return None
 
 
-def aimbot_license(repo, aimbot="aimbot"):
+def aimbot_license(repo, aimbot="aimbot", row=None):
     """(license, restricted) from aimbot's registry when available, else ("", False)."""
-    lic = (aimbot_row(repo, aimbot) or {}).get("license") or {}
-    val, text = str(lic.get("value") or ""), str(lic.get("text") or "")
+    r = aimbot_row(repo, aimbot=aimbot) if row is None else row
+    val, text = aimbot_cell(r, "license", "value"), aimbot_cell(r, "license", "text")
     return val, "restricted" in text.lower()
 
 
-def aimbot_argv(repo, profile="thinking", aimbot="aimbot"):
+def aimbot_think_levels(row):
+    """thinking levels parsed from aimbot's think cell, lowercased."""
+    raw = aimbot_cell(row, "think", "value")
+    return [x.strip().lower() for x in raw.split("/") if x.strip()]
+
+
+def aimbot_always_thinking(row):
+    """true when aimbot records thinking levels with no off/none option and no instruct profile."""
+    levels = aimbot_think_levels(row)
+    profiles = {x.strip().lower() for x in aimbot_cell(row, "profiles", "value").split(",") if x.strip()}
+    return bool(levels) and not (THINK_OFF_LEVELS & set(levels)) and "instruct" not in profiles
+
+
+def aimbot_think_effort(row):
+    """lowest non-off thinking effort level recorded by aimbot, or ''."""
+    levels = set(aimbot_think_levels(row))
+    return next((lv for lv in LOWEST_THINK_EFFORTS if lv in levels), "")
+
+
+def aimbot_argv(repo, profile="thinking", aimbot="aimbot", row=None):
     """yield shlex token lists from aimbot argv --profile (profile, then instruct)."""
-    exe, row = aimbot_exe(aimbot), aimbot_row(repo, aimbot)
-    model = (row or {}).get("repo")
+    exe = aimbot_exe(aimbot)
+    r = aimbot_row(repo, aimbot=aimbot) if row is None else row
+    model = aimbot_cell(r, "repo", "value")
     if not exe or not model:
         return
     for prof in dict.fromkeys((profile, "instruct")):
@@ -431,9 +509,9 @@ def aimbot_argv(repo, profile="thinking", aimbot="aimbot"):
             yield shlex.split(text.replace("\\\n", " "))
 
 
-def aimbot_sampling(repo, profile="thinking", aimbot="aimbot"):
+def aimbot_sampling(repo, profile="thinking", aimbot="aimbot", row=None):
     """sampling dict from aimbot argv --profile for repo (thinking, else instruct), or {}."""
-    for tokens in aimbot_argv(repo, profile, aimbot):
+    for tokens in aimbot_argv(repo, profile, aimbot, row=row):
         out = {}
         for i, tok in enumerate(tokens[:-1]):
             if tok in CLI_TO_SAMPLING:
@@ -445,31 +523,107 @@ def aimbot_sampling(repo, profile="thinking", aimbot="aimbot"):
     return {}
 
 
-def aimbot_spec(repo, profile="thinking", aimbot="aimbot"):
-    """spec dict from aimbot argv --profile for repo (thinking, else instruct), or {}."""
-    for tokens in aimbot_argv(repo, profile, aimbot):
+def cap_spec(spec):
+    """cap overly wide DFlash draft depths (e.g. 15) for integrated GPUs."""
+    if spec.get("type") == "draft-dflash" and spec.get("draft_n_max", 0) > DFLASH_MAX_DRAFT:
+        return {**spec, "draft_n_max": DFLASH_MAX_DRAFT}
+    return spec
+
+
+def parse_aimbot_spec_text(row):
+    """parse aimbot's spec cell text (e.g. 'draft-dspark n3') as fallback when argv picks vllm."""
+    parts = aimbot_cell(row, "spec", "text").split()
+    if not parts or parts[0] == "none":
+        return {}
+    out = {"type": parts[0]}
+    if len(parts) > 1 and parts[1].startswith("n") and parts[1][1:].isdigit():
+        out["draft_n_max"] = int(parts[1][1:])
+    return cap_spec(out)
+
+
+def aimbot_spec(repo, profile="thinking", aimbot="aimbot", row=None):
+    """spec dict from aimbot argv --profile (or spec cell fallback), capped for DFlash."""
+    r = aimbot_row(repo, aimbot=aimbot) if row is None else row
+    for tokens in aimbot_argv(repo, profile, aimbot, row=r):
         out = {}
         for i, tok in enumerate(tokens[:-1]):
             if tok in CLI_TO_SPEC:
                 k = CLI_TO_SPEC[tok]
                 out[k] = int(tokens[i + 1]) if k == "draft_n_max" else tokens[i + 1]
         if out.get("type") and out["type"] != "none":
-            return out
-    return {}
+            return cap_spec(out)
+    return parse_aimbot_spec_text(r)
 
 
-def new_config(repo):
-    """a config knowing its repo, with license, [sampling], and [spec] from aimbot when available."""
+def aimbot_hints(repo, quant="", aimbot="aimbot", gufo=None):
+    """speed and runtime hints for repo[:quant] from aimbot when available, else {}."""
+    row = aimbot_row(repo, quant=quant, aimbot=aimbot)
+    if not row:
+        return {}
+    base = aimbot_cell(row, "repo", "value")
+    size_tokens = set(aimbot_cell(row, "size", "text").split())
+    g_exe = gufo_exe(gufo)
+    use_gufo = bool(g_exe and base in GUFO_LORA_TARGETS
+                    and aimbot_row(repo, quant=quant, aimbot=aimbot, extra=("--engine", "gufo")))
+    return {
+        "always_thinking": aimbot_always_thinking(row),
+        "think_effort": aimbot_think_effort(row),
+        "lazy_mode": "on" if "-l" in size_tokens else "",
+        "cpu_moe": (row.get("rung") or {}).get("fits") is False,
+        "spec": aimbot_spec(repo, aimbot=aimbot, row=row),
+        "gufo": g_exe if use_gufo else "",
+        "targets": (GUFO_LORA_TARGETS.get(base) or "") if use_gufo else "",
+    }
+
+
+def aimbot_runtime_flags(repo, quant="", config=None, machine=None, cli_args=(), command="build",
+                         aimbot="aimbot", gufo=None):
+    """fallback CLI flags inferred from aimbot without overriding config, machine, or cli_args."""
+    if os.environ.get("HIEROPHANT_NO_AIMBOT") == "1" or not repo or "/" not in repo:
+        return []
+    hints = aimbot_hints(repo, quant=quant, aimbot=aimbot, gufo=gufo)
+    if not hints:
+        return []
+    search, model = (config or {}).get("search", {}), (config or {}).get("model", {})
+    defaults, cli = (machine or {}).get("defaults", {}), set(cli_args)
+    out = []
+    if hints["lazy_mode"] and "lazy_mode" not in defaults and "--lazy-mode" not in cli:
+        out += ["--lazy-mode", hints["lazy_mode"]]
+    cpu_moe = bool(search.get("cpu_moe")) or "--cpu-moe" in cli or hints["cpu_moe"]
+    if hints["cpu_moe"] and "cpu_moe" not in search and "--cpu-moe" not in cli:
+        out.append("--cpu-moe")
+    has_nothink = any("refusals" in q.get("eval", {}) for q in (config or {}).get("quant", {}).values())
+    if (command == "build" and hints["always_thinking"] and not has_nothink
+            and "always_thinking" not in model and "--always-thinking" not in cli):
+        out.append("--always-thinking")
+    if (command == "build" and hints["think_effort"] == "minimal"
+            and "think_effort" not in search and "--think-effort" not in cli):
+        out += ["--think-effort", "minimal"]
+    if not cpu_moe and hints["spec"] and not (config or {}).get("spec") and "--spec-type" not in cli:
+        out += cli_spec_flags(hints["spec"])
+    if hints["gufo"] and "--server" not in cli and "--url" not in cli:
+        out += ["--server", hints["gufo"]]
+        if command == "build" and hints["targets"] and "targets" not in search and "--targets" not in cli:
+            out += ["--targets", hints["targets"]]
+    return out
+
+
+def new_config(repo, aimbot="aimbot"):
+    """a config knowing its repo, with license, thinking, [sampling], and [spec] from aimbot."""
     name = GGUF_SUFFIX.sub("", repo.rpartition("/")[2])
-    lic, restricted = aimbot_license(repo)
+    row = aimbot_row(repo, aimbot=aimbot)
+    lic, restricted = aimbot_license(repo, aimbot=aimbot, row=row)
     comment = " # restricted in aimbot's registry: read its terms before publishing" if restricted else \
         ("" if lic else " # unconfirmed; publish needs it")
-    text = f'[model]\nname = "{name}"\nrepo = "{repo}"\nlicense = "{lic}"{comment}\n'
-    sample = aimbot_sampling(repo)
+    always = "always_thinking = true\n" if aimbot_always_thinking(row) else ""
+    text = f'[model]\nname = "{name}"\nrepo = "{repo}"\nlicense = "{lic}"{comment}\n{always}'
+    if aimbot_think_effort(row) == "minimal":
+        text += '\n[search]\nthink_effort = "minimal"\n'
+    sample = aimbot_sampling(repo, aimbot=aimbot, row=row)
     if sample:
         body = "\n".join(f"{k} = {sample[k]:g}" for k in SAMPLING_KEYS if k in sample)
         text += f"\n[sampling]\n{body}\n"
-    spec = aimbot_spec(repo)
+    spec = aimbot_spec(repo, aimbot=aimbot, row=row)
     if spec:
         lines = [f'type = "{spec["type"]}"']
         if "draft_n_max" in spec:

@@ -7,6 +7,7 @@
 static const char * TOKEN_ENV     = "HF_TOKEN";
 static const char * OFFLINE_ENV   = "LLAMA_ARG_OFFLINE";
 static const char * LAZY_MODE_ENV = "LLAMA_ARG_LAZY_MODE";
+static const char * CPU_MOE_ENV   = "LLAMA_ARG_CPU_MOE";
 
 static std::string env(const char * name) {
     const char * v = getenv(name);
@@ -58,7 +59,16 @@ llama_model * load_model(const args & a) {
     auto mparams         = llama_model_default_params();
     mparams.n_gpu_layers = a.i32("-ngl", mparams.n_gpu_layers);
     mparams.lazy_mode    = parse_lazy_mode(a.str("--lazy-mode", env(LAZY_MODE_ENV)));
-    llama_model * model  = llama_model_load_from_file(resolve_model(a).path.c_str(), mparams);
+    std::vector<llama_model_tensor_buft_override> overrides;
+    if (a.has(ARG_CPU_MOE) || !env(CPU_MOE_ENV).empty()) {
+        overrides.push_back(llm_ffn_exps_cpu_override());
+        overrides.push_back({ nullptr, nullptr });
+        mparams.tensor_buft_overrides = overrides.data();
+        mparams.load_mode             = LLAMA_LOAD_MODE_MMAP;
+        mparams.use_extra_bufts       = false;
+        mparams.no_host               = true;
+    }
+    llama_model * model = llama_model_load_from_file(resolve_model(a).path.c_str(), mparams);
     if (!model) {
         fatal("failed to load model");
     }

@@ -4,8 +4,6 @@ abliteration LoRA adapters computed directly from quantized GGUF weights.
 
 ![hierophant KL-budgeted abliteration chart](docs/media/hero.svg)
 
-status: active | tags: ai
-
 keeping a second full-precision or quantized copy of every decensored model
 wastes tens of gigabytes of disk and prevents switching behavior per request.
 hierophant extracts refusal directions from the base model, projects them onto

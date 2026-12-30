@@ -450,20 +450,103 @@ adapter_metadata(const provenance & pv, const output_spec & o, const std::vector
     return g;
 }
 
+static void append_bytes(std::vector<uint8_t> & buf, const void * src, size_t n) {
+    const auto * p = (const uint8_t *) src;
+    buf.insert(buf.end(), p, p + n);
+}
+
+template <typename T> static void append_val(std::vector<uint8_t> & buf, T v) {
+    append_bytes(buf, &v, sizeof(v));
+}
+
+// locate the byte offset where gguf's tensor_info section begins (right after header + kv).
+static size_t
+find_tensor_info_offset(const std::vector<uint8_t> & meta, const std::vector<ggml_tensor *> & tensors, size_t align) {
+    size_t ti_bytes = 0;
+    for (const ggml_tensor * t : tensors) {
+        ti_bytes += sizeof(uint64_t) + strlen(t->name) + sizeof(uint32_t) + GGML_MAX_DIMS * sizeof(uint64_t) +
+                    sizeof(uint32_t) + sizeof(uint64_t);
+    }
+    const char *   first = tensors[0]->name;
+    const uint64_t flen  = strlen(first);
+    const uint32_t maxd  = GGML_MAX_DIMS;
+    for (size_t pad = 0; pad < align; pad++) {
+        if (meta.size() < ti_bytes + pad) {
+            break;
+        }
+        const size_t off = meta.size() - ti_bytes - pad;
+        if (GGML_PAD(off + ti_bytes, align) != meta.size()) {
+            continue;
+        }
+        if (memcmp(meta.data() + off, &flen, sizeof(flen)) == 0 &&
+            memcmp(meta.data() + off + sizeof(flen), first, flen) == 0 &&
+            memcmp(meta.data() + off + sizeof(flen) + flen, &maxd, sizeof(maxd)) == 0) {
+            return off;
+        }
+    }
+    fatal("failed to locate gguf tensor info section");
+}
+
+// write a gguf adapter with exact tensor n_dims (2 for dense/embd, 3 for expert stacks):
+// ggml's gguf_write_to_file always emits GGML_MAX_DIMS (4), which strict loaders like gufo reject.
 static void
 write_adapter(const std::string & path, gguf_context * g, const std::vector<lora_pair> & pairs, ggml_type type) {
     size_t bytes = 0;
     for (const auto & p : pairs) {
         bytes += (p.a.size() + p.b.size()) * ggml_type_size(type) + 2 * GGML_MEM_ALIGN;
     }
-    ggml_init_params params = { 2 * pairs.size() * ggml_tensor_overhead() + bytes, nullptr, false };
-    ggml_context *   ctx    = ggml_init(params);
+    ggml_init_params           params = { 2 * pairs.size() * ggml_tensor_overhead() + bytes, nullptr, false };
+    ggml_context *             ctx    = ggml_init(params);
+    std::vector<ggml_tensor *> tensors;
+    tensors.reserve(2 * pairs.size());
     for (const auto & p : pairs) {
-        gguf_add_tensor(g, new_tensor(ctx, p.name + LORA_A_SUFFIX, p.ne_a, p.a, type));
-        gguf_add_tensor(g, new_tensor(ctx, p.name + LORA_B_SUFFIX, p.ne_b, p.b, type));
+        tensors.push_back(new_tensor(ctx, p.name + LORA_A_SUFFIX, p.ne_a, p.a, type));
+        tensors.push_back(new_tensor(ctx, p.name + LORA_B_SUFFIX, p.ne_b, p.b, type));
     }
-    if (!gguf_write_to_file(g, path.c_str(), false)) {
+    for (ggml_tensor * t : tensors) {
+        gguf_add_tensor(g, t);
+    }
+    if (tensors.empty()) {
+        if (!gguf_write_to_file(g, path.c_str(), false)) {
+            fatal("failed to write '%s'", path.c_str());
+        }
+        gguf_free(g);
+        ggml_free(ctx);
+        return;
+    }
+    const size_t         align = gguf_get_alignment(g);
+    std::vector<uint8_t> meta(gguf_get_meta_size(g));
+    gguf_get_meta_data(g, meta.data());
+    const size_t         kv_end = find_tensor_info_offset(meta, tensors, align);
+    std::vector<uint8_t> hdr(meta.begin(), meta.begin() + kv_end);
+    for (size_t i = 0; i < tensors.size(); i++) {
+        const ggml_tensor * t      = tensors[i];
+        const uint64_t      nlen   = strlen(t->name);
+        const uint32_t      n_dims = t->ne[2] > 1 ? 3 : 2;
+        append_val(hdr, nlen);
+        append_bytes(hdr, t->name, nlen);
+        append_val(hdr, n_dims);
+        for (uint32_t d = 0; d < n_dims; d++) {
+            append_val(hdr, (uint64_t) t->ne[d]);
+        }
+        append_val(hdr, (uint32_t) t->type);
+        append_val(hdr, (uint64_t) gguf_get_tensor_offset(g, (int64_t) i));
+    }
+    hdr.resize(GGML_PAD(hdr.size(), align), 0);
+    FILE * f = fopen(path.c_str(), "wb");
+    if (!f || fwrite(hdr.data(), 1, hdr.size(), f) != hdr.size()) {
         fatal("failed to write '%s'", path.c_str());
+    }
+    std::vector<uint8_t> zpad(align, 0);
+    for (const ggml_tensor * t : tensors) {
+        const size_t nb  = ggml_nbytes(t);
+        const size_t pad = GGML_PAD(nb, align) - nb;
+        if (fwrite(t->data, 1, nb, f) != nb || (pad && fwrite(zpad.data(), 1, pad, f) != pad)) {
+            fatal("failed to write '%s'", path.c_str());
+        }
+    }
+    if (fclose(f) != 0) {
+        fatal("failed to close '%s'", path.c_str());
     }
     gguf_free(g);
     ggml_free(ctx);
